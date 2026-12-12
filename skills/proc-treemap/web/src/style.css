@@ -7,7 +7,7 @@ h1{font-size:18px;margin:0}header p,#note{color:var(--mut);margin:2px 0 10px}
 .gauge{padding:6px 8px;border-radius:6px;background:var(--track)}
 .gauge .row{display:flex;justify-content:space-between;font-weight:600}
 .gauge .bar{height:6px;border-radius:3px;background:rgba(128,128,128,.25);margin:4px 0;overflow:hidden}
-.gauge .fill{height:100%;transition:width 1s linear,background-color 1s}
+.gauge .fill{height:100%;transition:width 2s linear,background-color 2s}
 .gauge small{color:var(--mut)}
 #tm{position:relative;width:100%;height:max(560px,calc(100vh - 230px));border-radius:6px;overflow:hidden}
 .n{position:absolute;box-sizing:border-box;overflow:hidden;color:#fff;text-shadow:0 1px 1px rgba(0,0,0,.45)}

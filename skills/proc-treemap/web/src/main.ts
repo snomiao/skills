@@ -10,6 +10,8 @@ type Snap = { ts: string; ncpu: number; load: string; note: string; resources: R
 const $ = (id: string) => document.getElementById(id)!;
 const sev = (p: number) => (p >= 90 ? "var(--crit)" : p >= 70 ? "var(--warn)" : "var(--ok)");
 const sevHex = (p: number) => (p >= 90 ? "#d63a2f" : p >= 70 ? "#e0a100" : "#2e9e5b");
+// Transition length in ms (default 4 s, slower than the 1 s sampling so cells drift); override with ?anim=<ms>.
+const ANIM = Number(new URLSearchParams(location.search).get("anim")) || 4000;
 const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const clean = (n: string) => n.replace(/ \[\d+\]$/, "");
 
@@ -45,7 +47,7 @@ function drawGauges(gs: Gauge[]) {
 }
 
 // Cells are keyed by resource/app/process, so each keeps its identity between frames and animates
-// to its new position. Samples arrive ~1/s and each animation lasts 2 s with a linear ease, so a
+// to its new position. Samples arrive ~1/s and each animation lasts ANIM ms (4 s default) with a linear ease, so a
 // retargeted cell keeps moving at a steady pace instead of restarting.
 function drawTreemap(S: Snap, dur: number) {
   const el = $("tm");
@@ -88,7 +90,7 @@ function drawTreemap(S: Snap, dur: number) {
 }
 
 let last: Snap | undefined, live = false, first = true;
-function render(S: Snap, dur = 2000) {
+function render(S: Snap, dur = ANIM) {
   last = S;
   $("ts").textContent = `${live ? "● LIVE" : "Snapshot"} ${S.ts} · ${S.ncpu} cores · load ${S.load}`;
   $("note").textContent = S.note + " Area = % of that resource's capacity; red frame = near its limit.";

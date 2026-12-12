@@ -8,7 +8,7 @@ description: Show where CPU, memory, disk I/O and network go as ONE live treemap
 All four resources share one metric, **% of capacity**, so they share one area scale: a resource near its limit becomes a big red-framed block, an idle one shrinks. Inside each: app → process. A gauge row on top adds Swap and Disk space, which have no per-process split but are the usual walls (full swap ⇒ everything slows).
 
 - Rust server (`rs/`): samples with `sysinfo`, per-process network from a `nettop` stream (macOS), pushes one JSON snapshot per second over a **WebSocket** (`/ws`); also `/data.json`.
-- Vite + d3 frontend (`web/`): keyed cells animate between frames (1 s samples, 2 s linear transitions). `bun run build` produces one self-contained `web/dist/index.html` (d3 bundled, offline) that the Rust binary embeds.
+- Vite + d3 frontend (`web/`): keyed cells animate between frames (1 s samples, 4 s linear transitions; `?anim=<ms>` overrides). `bun run build` produces one self-contained `web/dist/index.html` (d3 bundled, offline) that the Rust binary embeds.
 
 ## Workflow
 
