@@ -3,6 +3,7 @@
 //! WebSocket.
 //!
 //!   proc-treemap [--port 5251] [--bind 127.0.0.1] [--interval 1] [--disk-mbps 3000] [--net-mbps 1000]
+//!                [--scan on|off] [--scan-root /System/Volumes/Data] [--scan-minutes 30]
 //!
 //! GET /          page            GET /ws         WebSocket, one JSON snapshot per interval
 //! GET /data.json latest snapshot (also what the page falls back to)
@@ -13,6 +14,7 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,12 +30,68 @@ const ALIASES: [(&str, &str); 5] = [
     ("com.docker.virtualization", "OrbStack"),
     ("Virtualization.VirtualMachine", "OrbStack"),
 ];
+const DU_TIMEOUT: Duration = Duration::from_secs(600);
 const FLOOR_PCT: f64 = 0.08; // cells smaller than this (% of capacity) fold into "N small procs"
+
+/// Disk-space breakdown from the background folder scan: top-level folders, each with its children (KiB).
+#[derive(Default)]
+struct ScanState {
+    root: String,
+    tops: Vec<Top>,
+    done: usize,
+    total: usize,
+}
+struct Top {
+    name: String,
+    path: String,
+    kb: u64,
+    kids: Vec<(String, u64)>,
+}
+
+/// `nice du -kxd <depth> <path>` -> [(path, KiB)]; killed after `timeout` (keeps what was printed).
+fn run_du(path: &str, depth: u32, timeout: Duration) -> Vec<(String, u64)> {
+    let Ok(mut child) = Command::new("nice").args(["-n", "19", "du", "-kxd", &depth.to_string(), path]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return vec![] };
+    let out = child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        BufReader::new(out).lines().map_while(Result::ok).filter_map(|l| { let (k, p) = l.split_once('\t')?; Some((p.to_string(), k.trim().parse().ok()?)) }).collect::<Vec<(String, u64)>>()
+    });
+    let t0 = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) if t0.elapsed() > timeout => { let _ = child.kill(); let _ = child.wait(); break; }
+            Ok(None) => thread::sleep(Duration::from_millis(200)),
+        }
+    }
+    reader.join().unwrap_or_default()
+}
+
+/// Slow background scan: one `du -d 1` per top-level folder, results published as each finishes,
+/// repeated every `every`. Disk-space digging is expensive, so it runs at idle priority and far
+/// less often than the 1 s resource sampling.
+fn spawn_scanner(state: Arc<Mutex<ScanState>>, root: String, every: Duration) {
+    thread::spawn(move || loop {
+        let mut dirs: Vec<String> = std::fs::read_dir(&root).map(|rd| rd.flatten().filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)).map(|e| e.path().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        dirs.sort();
+        { let mut st = state.lock().unwrap(); st.root = root.clone(); st.done = 0; st.total = dirs.len(); }
+        for d in dirs {
+            let entries = run_du(&d, 1, DU_TIMEOUT);
+            let kb = entries.iter().find(|e| e.0 == d).map(|e| e.1).unwrap_or(0);
+            let kids = entries.into_iter().filter(|e| e.0 != d).collect();
+            let mut st = state.lock().unwrap();
+            let top = Top { name: d.rsplit('/').next().unwrap_or(&d).to_string(), path: d.clone(), kb, kids };
+            match st.tops.iter_mut().find(|t| t.path == d) { Some(t) => *t = top, None => st.tops.push(top) }
+            st.done += 1;
+        }
+        thread::sleep(every);
+    });
+}
 
 struct Shared {
     snap: Mutex<(u64, String)>, // (sequence, json)
     cv: Condvar,
     clients: AtomicUsize,
+    scans: AtomicUsize,
 }
 
 /// pid -> (name, bytes_in/s, bytes_out/s), kept fresh by a background `nettop` stream (macOS).
@@ -109,6 +167,7 @@ struct Sampler {
     tick: u64,
     models: Vec<String>,
     net: NetMap,
+    scan: Arc<Mutex<ScanState>>,
     disk_bps: f64,
     net_bps_dir: f64, // per direction
 }
@@ -191,6 +250,26 @@ impl Sampler {
         let (sp_total, sp_used) = space.map(|d| (d.total_space() as f64, (d.total_space() - d.available_space()) as f64)).unwrap_or((1.0, 0.0));
         let swap_pct = if swap_total > 0.0 { swap_used / swap_total * 100.0 } else { 0.0 };
         let space_pct = sp_used / sp_total * 100.0;
+        let (space_groups, scan_info) = {
+            let sc = self.scan.lock().unwrap();
+            let tot_kb = sp_total / 1024.0;
+            let pct = |kb: u64| kb as f64 / tot_kb * 100.0;
+            let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+            let (mut gs, mut covered): (Vec<Value>, f64) = (vec![], 0.0);
+            for t in sc.tops.iter().filter(|t| t.kb > 0) {
+                let mut leaves: Vec<Value> = t.kids.iter().filter(|k| k.1 > 0).map(|k| json!({"name": base(&k.0), "value": pct(k.1), "path": k.0})).collect();
+                let rest = t.kb.saturating_sub(t.kids.iter().map(|k| k.1).sum::<u64>());
+                if rest > 0 { leaves.push(json!({"name": "(files)", "value": pct(rest), "path": t.path})); }
+                covered += pct(t.kb);
+                gs.push(json!({"name": t.name, "path": t.path, "children": leaves}));
+            }
+            let other = (space_pct - covered).max(0.0);
+            if other > 0.05 {
+                let nm = if sc.tops.is_empty() { "used (scan pending)" } else { "other / not scanned" };
+                gs.push(json!({"name": nm, "special": 1, "children": [{"name": nm, "value": other}]}));
+            }
+            (gs, json!({"root": sc.root, "done": sc.done, "total": sc.total}))
+        };
         let la = System::load_average().unwrap_or(sysinfo::LoadAvg { one: 0.0, five: 0.0, fifteen: 0.0 });
         let rate = |b: f64| if b >= 1e6 { format!("{:.1} MB/s", b / 1e6) } else { format!("{:.0} KB/s", b / 1e3) };
         let gib = |m: f64| format!("{:.1} GiB", m / 1024.0);
@@ -204,7 +283,7 @@ impl Sampler {
         }
 
         json!({
-            "ts": sh("date", &["+%F %T"]).trim(), "ncpu": ncpu as usize,
+            "ts": sh("date", &["+%F %T"]).trim(), "ncpu": ncpu as usize, "scan": scan_info,
             "load": format!("{:.1} {:.1} {:.1}", la.one, la.five, la.fifteen), "note": note,
             "resources": [
                 res("cpu", "CPU", cpu_pct, ncpu * 100.0, cpu_g),
@@ -212,7 +291,7 @@ impl Sampler {
                 res("swap", "Swap", swap_pct, swap_total, vec![json!({"name": "swap used", "children": [{"name": "swap used", "value": swap_pct}]})]),
                 res("disk", "Disk I/O", disk_pct, self.disk_bps, disk_g),
                 res("net", "Network", net_pct, 2.0 * self.net_bps_dir, net_g),
-                res("space", "Disk space", space_pct, sp_total, vec![json!({"name": "files", "children": [{"name": "files", "value": space_pct}]})]),
+                res("space", "Disk space", space_pct, sp_total, space_groups),
             ],
             "gauges": [
                 {"id": "cpu", "name": "CPU", "pct": cpu_pct, "detail": format!("{:.0}% of {:.0}%", cpu_pct * ncpu, ncpu * 100.0)},
@@ -294,7 +373,11 @@ fn serve_ws(s: TcpStream, shared: Arc<Shared>) {
     let _ = ws.get_ref().set_read_timeout(Some(Duration::from_millis(5)));
     shared.clients.fetch_add(1, Relaxed);
     let mut seen = 0u64;
+    let (tx, rx) = mpsc::channel::<String>();
     loop {
+        while let Ok(m) = rx.try_recv() {
+            if ws.send(Message::text(m)).is_err() { shared.clients.fetch_sub(1, Relaxed); return; }
+        }
         let msg = {
             let mut g = shared.snap.lock().unwrap();
             if g.0 == seen {
@@ -310,6 +393,25 @@ fn serve_ws(s: TcpStream, shared: Arc<Shared>) {
         // read side: answers pings and notices the browser closing
         match ws.read() {
             Ok(Message::Close(_)) => break,
+            Ok(Message::Text(t)) => {
+                // {"scan": "/abs/path"}: on-demand folder breakdown (du depth 2), answered when done
+                if let Some(path) = serde_json::from_str::<Value>(t.as_str()).ok().and_then(|v| v["scan"].as_str().map(String::from)) {
+                    let p = std::path::Path::new(&path);
+                    let ok = p.is_absolute() && p.is_dir() && !p.components().any(|c| matches!(c, std::path::Component::ParentDir));
+                    if ok && shared.scans.fetch_add(1, Relaxed) < 3 {
+                        let (tx, sh2) = (tx.clone(), shared.clone());
+                        thread::spawn(move || {
+                            let t0 = Instant::now();
+                            let entries = run_du(&path, 2, DU_TIMEOUT);
+                            sh2.scans.fetch_sub(1, Relaxed);
+                            let _ = tx.send(json!({"dir": {"path": path, "entries": entries, "ms": t0.elapsed().as_millis() as u64}}).to_string());
+                        });
+                    } else {
+                        if ok { shared.scans.fetch_sub(1, Relaxed); }
+                        let _ = tx.send(json!({"dir": {"path": path, "entries": [], "error": if ok { "busy" } else { "bad path" }}}).to_string());
+                    }
+                }
+            }
             Ok(_) => {}
             Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
             Err(_) => break,
@@ -327,10 +429,16 @@ fn main() {
     let disk_bps = opt("--disk-mbps", "3000").parse::<f64>().unwrap_or(3000.0) * 1e6;
     let net_bps_dir = opt("--net-mbps", "1000").parse::<f64>().unwrap_or(1000.0) * 1e6 / 8.0;
 
+    let scan: Arc<Mutex<ScanState>> = Arc::new(Mutex::new(ScanState::default()));
+    let scan_root = opt("--scan-root", if cfg!(target_os = "macos") { "/System/Volumes/Data" } else { "/" });
+    let scan_every = Duration::from_secs_f64(opt("--scan-minutes", "30").parse::<f64>().unwrap_or(30.0) * 60.0);
+    if opt("--scan", "on") != "off" {
+        spawn_scanner(scan.clone(), scan_root, scan_every);
+    }
     let net: NetMap = Arc::new(Mutex::new(HashMap::new()));
     spawn_nettop(net.clone(), interval_s.round().max(1.0) as u64);
-    let shared = Arc::new(Shared { snap: Mutex::new((0, "{}".into())), cv: Condvar::new(), clients: AtomicUsize::new(0) });
-    let mut sp = Sampler { sys: System::new().expect("sysinfo"), disks: Disks::new_with_refreshed_list().expect("disks"), last: Instant::now(), tick: 0, models: vec![], net, disk_bps, net_bps_dir };
+    let shared = Arc::new(Shared { snap: Mutex::new((0, "{}".into())), cv: Condvar::new(), clients: AtomicUsize::new(0), scans: AtomicUsize::new(0) });
+    let mut sp = Sampler { sys: System::new().expect("sysinfo"), disks: Disks::new_with_refreshed_list().expect("disks"), last: Instant::now(), tick: 0, models: vec![], net, scan, disk_bps, net_bps_dir };
     sp.sys.refresh_processes(ProcessesToUpdate::All, true);
     thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     let first = sp.snapshot();

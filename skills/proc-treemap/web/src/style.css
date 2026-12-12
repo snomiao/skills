@@ -2,14 +2,15 @@
 @media(prefers-color-scheme:dark){:root{--bg:#141414;--fg:#eee;--mut:#9a9a9a;--track:#2c2c2c}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif;padding:16px}
-h1{font-size:18px;margin:0}header p,#note{color:var(--mut);margin:2px 0 10px}
+h1{font-size:18px;margin:0}header{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}header p,#note{color:var(--mut);margin:2px 0 10px}
+#opts{display:flex;gap:10px;align-items:center;font-size:13px;color:var(--mut)}#opts label{display:flex;gap:4px;align-items:center;cursor:pointer;color:var(--fg)}
 #gauges{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin-bottom:12px}
 .gauge{padding:6px 8px;border-radius:6px;background:var(--track)}
 .gauge .row{display:flex;justify-content:space-between;font-weight:600}
 .gauge .bar{height:6px;border-radius:3px;background:rgba(128,128,128,.25);margin:4px 0;overflow:hidden}
 .gauge .fill{height:100%;transition:width 2s linear,background-color 2s}
 .gauge small{color:var(--mut)}
-#tm{position:relative;width:100%;height:max(560px,calc(100vh - 230px));border-radius:6px;overflow:hidden}
+#tm,#fm{position:relative;width:100%;height:max(560px,calc(100vh - 230px));border-radius:6px;overflow:hidden}
 .n{position:absolute;box-sizing:border-box;overflow:hidden;color:#fff;text-shadow:0 1px 1px rgba(0,0,0,.45)}
 .n.p{border:1px solid rgba(255,255,255,.5);font-size:11px;line-height:1.15;padding:2px 3px}
 .n.r{z-index:0}.n.a{z-index:1}.n.p{z-index:2}
@@ -17,3 +18,12 @@ h1{font-size:18px;margin:0}header p,#note{color:var(--mut);margin:2px 0 10px}
 .n.r .lbl{font-weight:700;font-size:13px;padding:1px 4px;white-space:nowrap}
 .n.a .lbl{font-weight:600;font-size:11px;padding:0 3px;white-space:nowrap}
 .n.idle{color:var(--mut);text-shadow:none}.n.p.idle{border-color:rgba(128,128,128,.25)}
+#sp{position:absolute;inset:0;pointer-events:none;z-index:10}
+.sp{position:absolute}.sp svg{width:100%;height:100%;display:block;overflow:visible}
+.sp .ar{fill:rgba(255,255,255,.22)}.sp .ln{fill:none;stroke:rgba(255,255,255,.92);stroke-width:1.5;vector-effect:non-scaling-stroke}
+#fm .n{cursor:pointer}.n.clk{cursor:pointer}
+#crumbs{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin:0 0 8px;font-size:13px}
+#crumbs button{all:unset;cursor:pointer;padding:2px 8px;border-radius:12px;background:var(--track)}
+#crumbs button:hover{outline:1px solid var(--mut)}#crumbs span{color:var(--mut)}
+.busy{position:absolute;inset:0;display:grid;place-items:center;color:var(--mut);text-align:center;padding:20px}
+.gauge.clk{cursor:pointer}.gauge.clk:hover{outline:1px solid var(--mut)}

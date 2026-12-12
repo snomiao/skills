@@ -1,17 +1,17 @@
 import "./style.css";
 import * as d3 from "d3";
 
-type Leaf = { name: string; value: number };
-type Group = { name: string; special?: number; idle?: number; children: Leaf[] };
+type Leaf = { name: string; value: number; lv?: number; path?: string };
+type Group = { name: string; special?: number; idle?: number; tv?: number; path?: string; children: Leaf[] };
 type Resource = { id: string; name: string; pct: number; cap: number; children: Group[] };
 type Gauge = { id: string; name: string; pct: number; detail: string };
-type Snap = { ts: string; ncpu: number; load: string; note: string; resources: Resource[]; gauges: Gauge[] };
+type Snap = { scan?: { root: string; done: number; total: number }; ts: string; ncpu: number; load: string; note: string; resources: Resource[]; gauges: Gauge[] };
 
 const $ = (id: string) => document.getElementById(id)!;
 const sev = (p: number) => (p >= 90 ? "var(--crit)" : p >= 70 ? "var(--warn)" : "var(--ok)");
 const sevHex = (p: number) => (p >= 90 ? "#d63a2f" : p >= 70 ? "#e0a100" : "#2e9e5b");
-// Transition length in ms (default 4 s, slower than the 1 s sampling so cells drift); override with ?anim=<ms>.
-const ANIM = Number(new URLSearchParams(location.search).get("anim")) || 4000;
+// Transition length in ms (default 0.7 s: quick, because the layout itself is kept stable); override with ?anim=<ms>.
+const ANIM = Number(new URLSearchParams(location.search).get("anim")) || 700;
 const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const clean = (n: string) => n.replace(/ \[\d+\]$/, "");
 
@@ -42,21 +42,126 @@ function drawGauges(gs: Gauge[]) {
     e.select(".nm").text(g.name);
     e.select(".pc").text(g.pct.toFixed(g.pct < 10 ? 1 : 0) + "%").style("color", sev(g.pct));
     e.select<HTMLElement>(".fill").style("width", Math.min(100, g.pct) + "%").style("background-color", sev(g.pct));
-    e.select("small").text(g.detail);
+    e.select("small").text(g.detail + (g.id === "space" ? "  · click to dig into folders" : ""));
+    e.classed("clk", g.id === "space").on("click", g.id === "space" ? () => enterDir(last?.scan?.root ?? "/") : null);
   });
 }
 
+
+// ---- stable layout ---------------------------------------------------------------------------
+// Raw per-second values are noisy; sorting by them every tick reshuffles the whole map. So values
+// are smoothed (EMA), vanished cells decay instead of popping out, and sibling order only changes
+// when a cell is clearly (30%) bigger than the one before it.
+const ALPHA = 0.15, HYST = 1.3, QSTEP = 1.35;
+// Layout uses values snapped to ~25% steps: squarify is chaotic (a tiny change can flip a row break
+// and move many cells), so the map only moves when a value crosses a step. Labels stay exact.
+const quant = (v: number) => (v <= 0 ? 0 : Math.exp(Math.round(Math.log(v) / Math.log(QSTEP)) * Math.log(QSTEP)));
+// Apps under FOLD_IN % of a resource merge into one "other small" cell (and only leave it above
+// FOLD_OUT), so the long tail of tiny cells can't jitter the layout.
+const FOLD_IN = 0.35, FOLD_OUT = 0.55;
+const folded = new Set<string>();
+const hist = new Map<string, number[]>(); // key -> recent samples, for the line charts
+const HIST_MAX = 180;
+const OPTS: Record<string, boolean> = { idle: false, swap: false, space: false };
+try { Object.assign(OPTS, JSON.parse(localStorage.getItem("proc-treemap-opts") || "{}")); } catch {}
+const ema = new Map<string, number>();
+const metaAll = new Map<string, { rid: string; app: string; name: string; special?: number; path?: string; gpath?: string }>();
+const orders = new Map<string, string[]>();
+const normName = (n: string) => n.replace(/^\d+ small procs$/, "small procs");
+
+function stableOrder(pk: string, items: Map<string, number>): string[] {
+  const prev = (orders.get(pk) ?? []).filter((n) => items.has(n));
+  const known = new Set(prev);
+  const list = prev.concat([...items.keys()].filter((n) => !known.has(n)));
+  for (let pass = 0, swapped = true; swapped && pass < list.length; pass++) {
+    swapped = false;
+    for (let i = 1; i < list.length; i++) {
+      if (items.get(list[i])! > items.get(list[i - 1])! * HYST) { [list[i - 1], list[i]] = [list[i], list[i - 1]]; swapped = true; }
+    }
+  }
+  orders.set(pk, list);
+  return list;
+}
+
+function stabilize(S: Snap): Resource[] {
+  const seen = new Set<string>();
+  for (const r of S.resources) for (const g of r.children) {
+    if (g.idle) continue;
+    for (const l of g.children) {
+      const name = normName(l.name), key = `${r.id}\u0001${g.name}\u0001${name}`;
+      const prev = ema.get(key);
+      ema.set(key, prev === undefined ? l.value : prev + (l.value - prev) * ALPHA);
+      metaAll.set(key, { rid: r.id, app: g.name, name, special: g.special, path: l.path, gpath: g.path });
+      seen.add(key);
+    }
+  }
+  for (const [key, v] of ema) if (!seen.has(key)) { const nv = v * (1 - ALPHA); if (nv < 0.01) { ema.delete(key); metaAll.delete(key); } else ema.set(key, nv); }
+  return S.resources.map((r) => {
+    const byApp = new Map<string, Map<string, number>>(), special = new Map<string, number | undefined>(), gpaths = new Map<string, string | undefined>(), lpaths = new Map<string, string | undefined>();
+    for (const [key, v] of ema) {
+      const m = metaAll.get(key)!; if (m.rid !== r.id) continue;
+      if (!byApp.has(m.app)) byApp.set(m.app, new Map());
+      byApp.get(m.app)!.set(m.name, v); special.set(m.app, m.special); gpaths.set(m.app, m.gpath); lpaths.set(`${m.app}\u0001${m.name}`, m.path);
+    }
+    const appTotals = new Map([...byApp].map(([a, items]) => [a, [...items.values()].reduce((x, y) => x + y, 0)]));
+    let smallSum = 0;
+    for (const [app, t] of [...appTotals]) {
+      const k = r.id + "/" + app, now = special.get(app) ? false : folded.has(k) ? t < FOLD_OUT : t < FOLD_IN;
+      if (now) { folded.add(k); smallSum += t; appTotals.delete(app); byApp.delete(app); } else folded.delete(k);
+    }
+    if (smallSum > 0) { byApp.set("other small", new Map([["other small", smallSum]])); appTotals.set("other small", smallSum); special.set("other small", 1); }
+    let used = 0;
+    const children: Group[] = stableOrder(r.id, appTotals).map((app) => {
+      const items = byApp.get(app)!;
+      const leaves = stableOrder(`${r.id}/${app}`, items).map((name) => { used += items.get(name)!; return { name, value: items.get(name)!, lv: quant(items.get(name)!), path: lpaths.get(`${app}\u0001${name}`) }; });
+      return { name: app, special: special.get(app), tv: appTotals.get(app)!, path: gpaths.get(app), children: leaves };
+    });
+    const idle = Math.max(0, 100 - used);
+    if (idle > 0) children.push({ name: "idle", idle: 1, tv: idle, children: [{ name: "idle", value: idle, lv: quant(idle) }] });
+    return { ...r, children };
+  });
+}
+
+const view = (full: Resource[]) => full
+  .filter((r) => (r.id !== "swap" || OPTS.swap) && (r.id !== "space" || OPTS.space))
+  .map((r) => ({ ...r, children: r.children.filter((g) => OPTS.idle || !g.idle) }))
+  .filter((r) => r.children.length);
+
+function record(S: Snap, full: Resource[]) {
+  const alive = new Set<string>();
+  const push = (k: string, v: number) => { alive.add(k); const a = hist.get(k) ?? []; a.push(v); if (a.length > HIST_MAX) a.shift(); hist.set(k, a); };
+  for (const r of S.resources) push("r:" + r.id, r.pct);
+  for (const r of full) for (const g of r.children) if (!g.idle) push(`a:${r.id}/${g.name}`, g.tv ?? 0);
+  for (const k of hist.keys()) if (!alive.has(k)) hist.delete(k);
+}
+
+// Which cells get a line chart: resource headers and app blocks that are big enough.
+type Spark = { hs: number[]; max: number; x: number; y: number; w: number; h: number };
+function sparkFor(d: any): Spark | null {
+  const w = d.x1 - d.x0, h = d.y1 - d.y0;
+  if (d.depth === 1) {
+    const hs = hist.get("r:" + d.data.id);
+    return w >= 300 && h >= 60 && hs && hs.length > 3 ? { hs, max: 100, x: d.x1 - 158, y: d.y0 + 2, w: 150, h: 16 } : null;
+  }
+  if (d.depth === 2 && !d.data.idle && d.parent.data.id !== "space" && w >= 170 && h >= 90) {
+    const hs = hist.get(`a:${d.parent.data.id}/${d.data.name}`);
+    if (!hs || hs.length <= 3) return null;
+    const sh = Math.min(64, h * 0.4);
+    return { hs, max: Math.max(...hs) * 1.15 || 1, x: d.x0 + 4, y: d.y1 - sh - 4, w: w - 8, h: sh };
+  }
+  return null;
+}
+
 // Cells are keyed by resource/app/process, so each keeps its identity between frames and animates
-// to its new position. Samples arrive ~1/s and each animation lasts ANIM ms (4 s default) with a linear ease, so a
-// retargeted cell keeps moving at a steady pace instead of restarting.
-function drawTreemap(S: Snap, dur: number) {
+// to its new position. Samples arrive ~1/s and each animation lasts ANIM ms (0.7 s default).
+function drawTreemap(S: Snap, R: Resource[], dur: number) {
   const el = $("tm");
   const W = el.clientWidth, H = el.clientHeight;
   const root = {
     name: "root",
-    children: S.resources.map((r) => ({ ...r, kind: "r", children: r.children.map((g) => ({ ...g, kind: "a", rid: r.id, children: g.children.map((l) => ({ ...l, kind: "p", rid: r.id })) })) })),
+    children: R.map((r) => ({ ...r, kind: "r", children: r.children.map((g) => ({ ...g, kind: "a", rid: r.id, children: g.children.map((l) => ({ ...l, kind: "p", rid: r.id })) })) })),
   };
-  const h = d3.hierarchy<any>(root).sum((d) => d.value || 0).sort((a, b) => b.value! - a.value!);
+  const h = d3.hierarchy<any>(root).sum((d) => d.lv ?? 0); // quantized area; no sort: sibling order comes from stabilize()
   const big = (d: any) => d.x1 - d.x0 > 70 && d.y1 - d.y0 > 36;
   d3.treemap<any>().size([W, H]).tile(d3.treemapSquarify).round(false).paddingInner(1)
     .paddingTop((d) => (d.depth === 1 ? (d.y1 - d.y0 > 40 ? 20 : 3) : d.depth === 2 && big(d) ? 14 : 0))
@@ -77,37 +182,137 @@ function drawTreemap(S: Snap, dur: number) {
     const w = d.x1 - d.x0, hh = d.y1 - d.y0;
     if (d.depth === 1) return hh > 40 && w > 90 ? `${d.data.name}  ${d.data.pct.toFixed(d.data.pct < 10 ? 1 : 0)}%  ·  ${native(d.data.id, d.data.pct, d.data.cap)}` : "";
     if (d.depth === 2) return big(d) && !d.data.idle ? clean(d.data.name) : "";
-    return w > 46 && hh > 26 ? clean(d.data.name) + "\n" + native(rid(d), d.value, cap(d)) : "";
+    return w > 46 && hh > 26 ? clean(d.data.name) + "\n" + native(rid(d), d.data.value, cap(d)) : "";
   };
   const t = d3.transition().duration(reduce ? 0 : dur).ease(d3.easeLinear);
   const geo = (s: any) => s.style("left", (d: any) => d.x0 + "px").style("top", (d: any) => d.y0 + "px")
     .style("width", (d: any) => Math.max(0, d.x1 - d.x0) + "px").style("height", (d: any) => Math.max(0, d.y1 - d.y0) + "px").style("background", bg);
   d3.select(el).selectAll<HTMLDivElement, any>("div.n").data(nodes, key).join(
-    (enter) => { const e = enter.append("div").attr("class", (d: any) => "n " + ["", "r", "a", "p"][d.depth] + (d.data.idle || d.parent?.data.idle ? " idle" : "")).style("opacity", 0); e.append("div").attr("class", "lbl"); geo(e); e.transition(t).style("opacity", 1); return e; },
+    (enter) => { const e = enter.append("div").attr("class", (d: any) => "n " + ["", "r", "a", "p"][d.depth] + (d.data.idle || d.parent?.data.idle ? " idle" : "") + (rid(d) === "space" ? " clk" : "")).style("opacity", 0); e.append("div").attr("class", "lbl"); geo(e); e.transition(t).style("opacity", 1); return e; },
     (update) => { update.transition(t).call(geo); return update; },
     (exit) => exit.transition(t).style("opacity", 0).remove(),
-  ).order().attr("title", (d: any) => `${clean(d.data.name)} — ${d.value!.toFixed(2)}% of ${S.resources.find((r) => r.id === rid(d))!.name}`).select(".lbl").text(text);
+  ).order().attr("title", (d: any) => { const v = d.depth === 1 ? d.data.pct : d.depth === 2 ? d.data.tv : d.data.value; return `${clean(d.data.name)} — ${v.toFixed(2)}% of ${S.resources.find((r) => r.id === rid(d))!.name}`; }).select(".lbl").text(text);
+
+  // line charts: one overlay layer, so they sit above the cells; viewBox scaling keeps them glued to
+  // their cell while it moves
+  const specs = nodes.map((d) => ({ d, sp: sparkFor(d) })).filter((x): x is { d: any; sp: Spark } => !!x.sp);
+  const pos = (s: any) => s.style("left", (x: any) => x.sp.x + "px").style("top", (x: any) => x.sp.y + "px").style("width", (x: any) => x.sp.w + "px").style("height", (x: any) => x.sp.h + "px");
+  d3.select($("sp")).selectAll<HTMLDivElement, any>("div.sp").data(specs, (x: any) => key(x.d)).join(
+    (enter) => { const e = enter.append("div").attr("class", "sp"); e.html('<svg viewBox="0 0 100 40" preserveAspectRatio="none"><path class="ar"/><path class="ln"/></svg>'); pos(e); return e; },
+    (update) => { update.transition(t).call(pos); return update; },
+    (exit) => exit.remove(),
+  ).each(function (x: any) {
+    const n = x.sp.hs.length, pts = x.sp.hs.map((v: number, i: number) => `${((i / (n - 1)) * 100).toFixed(2)},${(39 - Math.min(1, v / x.sp.max) * 37).toFixed(2)}`);
+    this.querySelector(".ln")!.setAttribute("d", "M" + pts.join("L"));
+    this.querySelector(".ar")!.setAttribute("d", `M0,40L${pts.join("L")}L100,40Z`);
+  });
 }
 
-let last: Snap | undefined, live = false, first = true;
+// ---- disk space: drill into folders ----------------------------------------------------------
+// The server scans slowly in the background for the main view; clicking a disk-space cell asks it
+// (over the same WebSocket) for a `du` of that folder, two levels deep, and shows it here.
+type Entry = [string, number];
+const dirCache = new Map<string, Entry[]>();
+let dirPath: string | null = null, sock: WebSocket | undefined;
+const fmtKB = (kb: number) => (kb >= 1048576 ? (kb / 1048576).toFixed(1) + " GB" : kb >= 1024 ? (kb / 1024).toFixed(0) + " MB" : kb + " KB");
+const parentOf = (p: string) => p.slice(0, p.lastIndexOf("/")) || "/";
+const baseOf = (p: string) => p.slice(p.lastIndexOf("/") + 1) || p;
+
+function crumbs(path: string) {
+  const root = last?.scan?.root ?? "/", el = $("crumbs");
+  el.hidden = false; el.textContent = "";
+  const add = (label: string, go: () => void) => { if (el.childNodes.length) el.append(Object.assign(document.createElement("span"), { textContent: "›" })); const b = document.createElement("button"); b.textContent = label; b.onclick = go; el.append(b); };
+  add("◀ Resources", leaveDir);
+  add("Disk space", () => enterDir(root));
+  let acc = root;
+  for (const seg of path.startsWith(root) ? path.slice(root.length).split("/").filter(Boolean) : path.split("/").filter(Boolean)) { acc += (acc.endsWith("/") ? "" : "/") + seg; const a = acc; add(seg, () => enterDir(a)); }
+}
+// The root view comes from the server's background scan (already done per folder), not a fresh du.
+function rootEntries(S: Snap): Entry[] {
+  const r = S.resources.find((x) => x.id === "space"); if (!r || !S.scan) return [];
+  const kb = (pct: number) => Math.round((pct / 100) * r.cap / 1024), out: Entry[] = []; let total = 0;
+  for (const g of r.children) {
+    if (!g.path) continue;
+    const gk = kb(g.children.reduce((a, l) => a + l.value, 0)); total += gk; out.push([g.path, gk]);
+    for (const l of g.children) if (l.path && l.path !== g.path) out.push([l.path, kb(l.value)]);
+  }
+  return [[S.scan.root, total] as Entry].concat(out);
+}
+let scanSeen = -1;
+function enterDir(path: string) {
+  path = path.replace(/(.)\/$/, "$1"); dirPath = path;
+  $("tm").hidden = true; $("fm").hidden = false; crumbs(path);
+  if (path === last?.scan?.root && last) { dirCache.set(path, rootEntries(last)); scanSeen = last.scan.done; return drawDir(path); }
+  if (dirCache.has(path)) return drawDir(path);
+  $("fm").innerHTML = `<div class="busy">Scanning ${path} …<br>(du, two levels deep; big folders can take a few minutes)</div>`;
+  sock?.send(JSON.stringify({ scan: path }));
+}
+function leaveDir() { dirPath = null; $("crumbs").hidden = true; $("fm").hidden = true; $("tm").hidden = false; if (last) drawTreemap(last, view(lastFull), 0); }
+function drawDir(path: string) {
+  const entries = dirCache.get(path) ?? [], el = $("fm");
+  const total = entries.find((e) => e[0] === path)?.[1] ?? 0;
+  const d1 = entries.filter((e) => parentOf(e[0]) === path && e[0] !== path);
+  if (!d1.length && !total) { el.innerHTML = `<div class="busy">Nothing to show here (empty, or no permission).</div>`; return; }
+  const kids = d1.map((e) => ({ name: baseOf(e[0]), path: e[0], kb: e[1], children: [] as any[] }));
+  for (const e of entries) { const k = kids.find((k) => k.path === parentOf(e[0]) && e[0] !== k.path); if (k) k.children.push({ name: baseOf(e[0]), path: e[0], value: e[1] }); }
+  const root: any = { name: path, children: kids.map((k) => { const rest = k.kb - k.children.reduce((a: number, c: any) => a + c.value, 0); const ch = k.children.concat(rest > 0 ? [{ name: "(files)", path: k.path, value: rest }] : []); return { name: k.name, path: k.path, children: ch.length ? ch : [{ name: k.name, path: k.path, value: k.kb }] }; }) };
+  const direct = total - d1.reduce((a, e) => a + e[1], 0);
+  if (direct > 0) root.children.push({ name: "(files here)", path, children: [{ name: "(files here)", path, value: direct }] });
+  el.innerHTML = "";
+  const W = el.clientWidth, H = el.clientHeight;
+  const h = d3.hierarchy<any>(root).sum((d) => d.value || 0).sort((a, b) => b.value! - a.value!);
+  d3.treemap<any>().size([W, H]).tile(d3.treemapSquarify).paddingInner(1).paddingTop((d) => (d.depth === 1 && d.y1 - d.y0 > 36 ? 16 : 0))(h);
+  const colors = new Map<string, string>();
+  d3.select(el).selectAll("div.n").data(h.descendants().filter((d) => d.depth > 0)).join("div")
+    .attr("class", (d) => "n " + (d.depth === 1 ? "a" : "p"))
+    .style("left", (d) => d.x0 + "px").style("top", (d) => d.y0 + "px").style("width", (d) => d.x1 - d.x0 + "px").style("height", (d) => d.y1 - d.y0 + "px")
+    .style("background", (d) => { const g = d.depth === 1 ? d : d.parent!; if (!colors.has(g.data.name)) colors.set(g.data.name, palette[colors.size % palette.length]); const c = d3.color(colors.get(g.data.name)!)!; return d.depth === 1 ? c.formatHex() : (c as d3.RGBColor).darker(0.25).formatHex(); })
+    .attr("title", (d) => `${d.data.path} — ${fmtKB(d.value!)}`)
+    .on("click", (_e, d: any) => { if (d.data.path && d.data.path !== path && d.data.name !== "(files)" && d.data.name !== "(files here)") enterDir(d.data.path); })
+    .append("div").attr("class", "lbl").text((d) => { const w = d.x1 - d.x0, hh = d.y1 - d.y0; return d.depth === 1 ? (w > 60 && hh > 36 ? `${d.data.name}  ${fmtKB(d.value!)}` : "") : w > 56 && hh > 28 ? `${d.data.name}\n${fmtKB(d.value!)}` : ""; });
+}
+$("tm").addEventListener("click", (e) => {
+  const n = (e.target as HTMLElement).closest(".n.clk") as any;
+  if (!n) return;
+  const d: any = d3.select(n).datum();
+  enterDir(d.data.path ?? last?.scan?.root ?? "/");
+});
+
+let last: Snap | undefined, lastFull: Resource[] = [], live = false, first = true;
 function render(S: Snap, dur = ANIM) {
   last = S;
   $("ts").textContent = `${live ? "● LIVE" : "Snapshot"} ${S.ts} · ${S.ncpu} cores · load ${S.load}`;
   $("note").textContent = S.note + " Area = % of that resource's capacity; red frame = near its limit.";
   drawGauges(S.gauges);
-  drawTreemap(S, first ? 0 : dur);
+  lastFull = stabilize(S);
+  record(S, lastFull);
+  if (dirPath === null) drawTreemap(S, view(lastFull), first ? 0 : dur);
+  else if (S.scan && dirPath === S.scan.root && S.scan.done !== scanSeen) { scanSeen = S.scan.done; dirCache.set(dirPath, rootEntries(S)); drawDir(dirPath); }
   first = false;
 }
 let rt: number;
-addEventListener("resize", () => { clearTimeout(rt); rt = window.setTimeout(() => last && drawTreemap(last, 0), 100); });
+addEventListener("resize", () => { clearTimeout(rt); rt = window.setTimeout(() => { if (dirPath !== null) drawDir(dirPath); else if (last) drawTreemap(last, view(lastFull), 0); }, 100); });
 
 // Realtime over a WebSocket (same origin, relative to the page so it works under a path prefix);
 // reconnects with backoff, and falls back to a one-shot data.json if it never connects.
 function connect(retry = 0) {
   const url = new URL("ws", location.href); url.protocol = url.protocol.replace("http", "ws");
-  const ws = new WebSocket(url);
-  ws.onmessage = (e) => { live = true; retry = 0; render(JSON.parse(e.data)); };
+  const ws = new WebSocket(url); sock = ws;
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.dir) { if (m.dir.error) { $("fm").innerHTML = `<div class="busy">Scan refused: ${m.dir.error}. Try again in a moment.</div>`; return; } dirCache.set(m.dir.path, m.dir.entries); if (dirPath === m.dir.path) drawDir(m.dir.path); return; }
+    live = true; retry = 0; render(m);
+  };
   ws.onclose = () => { live = false; if (last) render(last, 0); setTimeout(() => connect(retry + 1), Math.min(10000, 500 * 2 ** retry)); };
   if (retry === 2 && !last) fetch("data.json").then((r) => r.json()).then((s) => render(s)).catch(() => {});
 }
+// "Show" switches in the top bar (idle headroom, swap, disk space); remembered per browser
+document.querySelectorAll<HTMLInputElement>("#opts input").forEach((cb) => {
+  cb.checked = !!OPTS[cb.dataset.o!];
+  cb.onchange = () => {
+    OPTS[cb.dataset.o!] = cb.checked;
+    try { localStorage.setItem("proc-treemap-opts", JSON.stringify(OPTS)); } catch {}
+    if (last) drawTreemap(last, view(lastFull), 400);
+  };
+});
 connect();

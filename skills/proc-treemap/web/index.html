@@ -5,9 +5,11 @@
 <title>Resource treemap</title>
 </head>
 <body>
-<header><h1>Resources</h1><p id="ts"></p></header>
+<header><div><h1>Resources</h1><p id="ts"></p></div><nav id="opts" aria-label="Show"><span>Show</span><label><input type="checkbox" data-o="idle">idle</label><label><input type="checkbox" data-o="swap">swap</label><label><input type="checkbox" data-o="space">disk space</label></nav></header>
 <div id="gauges"></div>
-<div id="tm"></div>
+<nav id="crumbs" hidden></nav>
+<div id="tm"><div id="sp"></div></div>
+<div id="fm" hidden></div>
 <p id="note"></p>
 <script type="module" src="/src/main.ts"></script>
 </body>

@@ -32,6 +32,8 @@ One live treemap of **CPU, memory, disk I/O and network**, every value as % of t
 - **Unified metric** → a saturated resource becomes a big red-framed block; gauges add swap and disk space
 - **Per process** → resource → app → process, with the memory no process owns (wired/GPU, compressor) as its own cell
 - **Realtime** → Rust server pushing snapshots over a WebSocket every second, d3 treemap animating between frames
+- **Disk space** → background `du` scan plus click-to-drill folder view, at its own slow cadence
+- **History** → small line charts in big blocks; switches in the top bar for idle / swap / disk space
 - **Vite frontend** with HMR for development; the build is a single file embedded in the Rust binary
 
 macOS and Linux (per-process network is macOS-only).
