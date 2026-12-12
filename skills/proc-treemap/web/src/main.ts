@@ -52,10 +52,7 @@ function drawGauges(gs: Gauge[]) {
 // Raw per-second values are noisy; sorting by them every tick reshuffles the whole map. So values
 // are smoothed (EMA), vanished cells decay instead of popping out, and sibling order only changes
 // when a cell is clearly (30%) bigger than the one before it.
-const ALPHA = 0.15, HYST = 1.3, QSTEP = 1.35;
-// Layout uses values snapped to ~25% steps: squarify is chaotic (a tiny change can flip a row break
-// and move many cells), so the map only moves when a value crosses a step. Labels stay exact.
-const quant = (v: number) => (v <= 0 ? 0 : Math.exp(Math.round(Math.log(v) / Math.log(QSTEP)) * Math.log(QSTEP)));
+const ALPHA = 0.15, HYST = 1.3;
 // Apps under FOLD_IN % of a resource merge into one "other small" cell (and only leave it above
 // FOLD_OUT), so the long tail of tiny cells can't jitter the layout.
 const FOLD_IN = 0.35, FOLD_OUT = 0.55;
@@ -64,6 +61,17 @@ const hist = new Map<string, number[]>(); // key -> recent samples, for the line
 const HIST_MAX = 180;
 const OPTS: Record<string, boolean> = { idle: false, swap: false, space: false };
 try { Object.assign(OPTS, JSON.parse(localStorage.getItem("proc-treemap-opts") || "{}")); } catch {}
+// Area snapping with hysteresis: a block's area is its value rounded to a step on a log scale, and only
+// moves to another step once the value is clearly (HYST of a step) past it, so a value hovering at a
+// boundary can't flip back and forth. Resource blocks use coarse x2 steps (Disk I/O and Network are
+// bursty), apps x2; leaves are scaled proportionally inside their app so they never move the app.
+const levels = new Map<string, number>();
+function snap(key: string, total: number, step: number, hyst = 0.7): number {
+  const x = Math.log(Math.max(total, 1e-6)) / Math.log(step), cur = levels.get(key);
+  const lvl = cur === undefined || Math.abs(x - cur) > hyst ? Math.round(x) : cur;
+  levels.set(key, lvl);
+  return Math.pow(step, lvl);
+}
 const ema = new Map<string, number>();
 const metaAll = new Map<string, { rid: string; app: string; name: string; special?: number; path?: string; gpath?: string }>();
 const orders = new Map<string, string[]>();
@@ -113,11 +121,11 @@ function stabilize(S: Snap): Resource[] {
     let used = 0;
     const children: Group[] = stableOrder(r.id, appTotals).map((app) => {
       const items = byApp.get(app)!;
-      const leaves = stableOrder(`${r.id}/${app}`, items).map((name) => { used += items.get(name)!; return { name, value: items.get(name)!, lv: quant(items.get(name)!), path: lpaths.get(`${app}\u0001${name}`) }; });
+      const leaves = stableOrder(`${r.id}/${app}`, items).map((name) => { used += items.get(name)!; return { name, value: items.get(name)!, path: lpaths.get(`${app}\u0001${name}`) }; });
       return { name: app, special: special.get(app), tv: appTotals.get(app)!, path: gpaths.get(app), children: leaves };
     });
     const idle = Math.max(0, 100 - used);
-    if (idle > 0) children.push({ name: "idle", idle: 1, tv: idle, children: [{ name: "idle", value: idle, lv: quant(idle) }] });
+    if (idle > 0) children.push({ name: "idle", idle: 1, tv: idle, children: [{ name: "idle", value: idle }] });
     return { ...r, children };
   });
 }
@@ -159,9 +167,13 @@ function drawTreemap(S: Snap, R: Resource[], dur: number) {
   const W = el.clientWidth, H = el.clientHeight;
   const root = {
     name: "root",
-    children: R.map((r) => ({ ...r, kind: "r", children: r.children.map((g) => ({ ...g, kind: "a", rid: r.id, children: g.children.map((l) => ({ ...l, kind: "p", rid: r.id })) })) })),
+    children: R.map((r) => {
+      const apps = r.children.map((g) => { const t = g.children.reduce((b, l) => b + l.value, 0); return { g, k: t > 0 ? snap(`a:${r.id}/${g.name}`, t, 2, 0.8) / t : 0 }; });
+      const tot = apps.reduce((a, x) => a + x.k * x.g.children.reduce((b, l) => b + l.value, 0), 0), kr = tot > 0 ? snap("r:" + r.id, tot, 2) / tot : 1;
+      return { ...r, kind: "r", children: apps.map(({ g, k }) => ({ ...g, kind: "a", rid: r.id, children: g.children.map((l) => ({ ...l, lv: l.value * k * kr, kind: "p", rid: r.id })) })) };
+    }),
   };
-  const h = d3.hierarchy<any>(root).sum((d) => d.lv ?? 0); // quantized area; no sort: sibling order comes from stabilize()
+  const h = d3.hierarchy<any>(root).sum((d) => d.lv ?? 0); // snapped area (see snap()); no sort: sibling order comes from stabilize()
   const big = (d: any) => d.x1 - d.x0 > 70 && d.y1 - d.y0 > 36;
   d3.treemap<any>().size([W, H]).tile(d3.treemapSquarify).round(false).paddingInner(1)
     .paddingTop((d) => (d.depth === 1 ? (d.y1 - d.y0 > 40 ? 20 : 3) : d.depth === 2 && big(d) ? 14 : 0))
