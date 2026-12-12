@@ -25,16 +25,28 @@ Fix and heal GitHub Pull Requests automatically:
 
 Systematically works through all PR issues in priority order, committing each fix separately for clean history.
 
+### proc-treemap
+
+Show where CPU and memory go as two interactive treemaps (app → process):
+
+- **CPU** → per-process `%CPU`, grouped by app (Chrome renderers, VMs, bun/node...)
+- **Memory** → per-process RSS **plus** the memory no process owns (macOS wired/GPU model weights, compressor; Linux kernel/cache)
+- **Context** → swap used, load average, loaded ollama models
+
+Stdlib-only Python, macOS and Linux.
+
 ## Install
 
 ```bash
 # recommend: bunx, which is way faster than npx
 bunx skills add snomiao/skills --skill modernize -g -y
 bunx skills add snomiao/skills --skill heal-pr -g -y
+bunx skills add snomiao/skills --skill proc-treemap -g -y
 
 # or npx if you are familiar with
 npx skills add snomiao/skills --skill modernize -g -y
 npx skills add snomiao/skills --skill heal-pr -g -y
+npx skills add snomiao/skills --skill proc-treemap -g -y
 ```
 
 ## What's Included
@@ -51,6 +63,11 @@ skills/modernize/
 
 skills/heal-pr/
 └── SKILL.md                     # PR healing workflow for Claude
+
+skills/proc-treemap/
+├── SKILL.md                     # CPU/memory breakdown workflow for Claude
+├── assets/index.html            # Dependency-free treemap page
+└── scripts/gen.py               # Snapshot processes -> data.json (macOS/Linux)
 ```
 
 ## License

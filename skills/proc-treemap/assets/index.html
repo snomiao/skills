@@ -1,0 +1,50 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>CPU / Memory treemap</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--mut:#666}
+@media(prefers-color-scheme:dark){:root{--bg:#141414;--fg:#eee;--mut:#9a9a9a}}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif;padding:16px}
+h1{font-size:18px;margin:0 0 4px}h2{font-size:15px;margin:20px 0 4px}p{color:var(--mut);margin:2px 0 8px}
+.tm{position:relative;width:100%;height:560px;border-radius:6px;overflow:hidden}
+.g,.c{position:absolute;box-sizing:border-box;overflow:hidden}
+.g{border:2px solid var(--bg)}
+.c{border:1px solid rgba(255,255,255,.55);color:#fff;font-size:11px;line-height:1.15;padding:2px 3px;text-shadow:0 1px 1px rgba(0,0,0,.45)}
+.gl{position:absolute;left:3px;top:1px;font-weight:700;font-size:12px;color:#fff;text-shadow:0 1px 2px rgba(0,0,0,.6);z-index:2;white-space:nowrap}
+</style>
+<h1>Process treemap</h1><p id=ts></p>
+<h2 id=h1></h2><p id=p1></p><div class=tm id=cpu></div>
+<h2 id=h2></h2><p id=p2></p><div class=tm id=mem></div>
+<script>
+const pal=["#2a6fdb","#d9531e","#1f9d6b","#8e44ad","#c0392b","#16a0b5","#b8860b","#6c7a89","#d6336c","#4c8c2b","#5b5fc7","#a0522d"];
+function squarify(items,x,y,w,h){ // items sorted desc, {value}
+  const tot=items.reduce((s,i)=>s+i.value,0),k=w*h/tot,res=[];let row=[];
+  const worst=(r,side)=>{const s=r.reduce((a,i)=>a+i.value*k,0),mx=Math.max(...r.map(i=>i.value*k)),mn=Math.min(...r.map(i=>i.value*k));return Math.max(side*side*mx/(s*s),s*s/(side*side*mn))};
+  const lay=r=>{const s=r.reduce((a,i)=>a+i.value*k,0);if(w>=h){const rw=s/h;let yy=y;r.forEach(i=>{const rh=i.value*k/rw;res.push({i,x,y:yy,w:rw,h:rh});yy+=rh});x+=rw;w-=rw}else{const rh=s/w;let xx=x;r.forEach(i=>{const rw=i.value*k/rh;res.push({i,x:xx,y,w:rw,h:rh});xx+=rw});y+=rh;h-=rh}};
+  for(const it of items){const side=Math.min(w,h);if(row.length&&worst([...row,it],side)>worst(row,side)){lay(row);row=[]}row.push(it)}
+  if(row.length)lay(row);return res}
+function draw(el,root,fmt){
+  el.innerHTML="";const W=el.clientWidth,H=el.clientHeight;
+  root.children.forEach(g=>g.value=g.children.reduce((s,c)=>s+c.value,0));
+  const gs=root.children.filter(g=>g.value>0).sort((a,b)=>b.value-a.value);
+  squarify(gs,0,0,W,H).forEach((r,gi)=>{
+    const g=r.i,col=g.special?"#444":pal[gi%pal.length];
+    const d=document.createElement("div");d.className="g";Object.assign(d.style,{left:r.x+"px",top:r.y+"px",width:r.w+"px",height:r.h+"px",background:col});
+    d.title=g.name+" — "+fmt(g.value);
+    if(r.w>60&&r.h>18){const l=document.createElement("div");l.className="gl";l.textContent=g.name+" "+fmt(g.value);d.appendChild(l)}
+    const top=r.h>34?18:0,cs=g.children.sort((a,b)=>b.value-a.value);
+    squarify(cs,0,top,r.w-4,r.h-4-top).forEach((c,ci)=>{
+      const e=document.createElement("div");e.className="c";Object.assign(e.style,{left:c.x+"px",top:c.y+"px",width:c.w+"px",height:c.h+"px",background:`color-mix(in srgb,${col} ${100-Math.min(ci,6)*7}%,#000)`});
+      e.title=c.i.name+" — "+fmt(c.i.value);
+      if(c.w>46&&c.h>26)e.textContent=c.i.name.replace(/ \[\d+\]$/,"")+"\n"+fmt(c.i.value),e.style.whiteSpace="pre-line";
+      d.appendChild(e)});
+    el.appendChild(d)})}
+fetch("data.json?"+Date.now()).then(r=>r.json()).then(D=>{
+  const fc=v=>v.toFixed(1)+"%",fm=v=>v>=1024?(v/1024).toFixed(1)+" GiB":v.toFixed(0)+" MiB";
+  const G=v=>(v/1024).toFixed(1);
+  ts.textContent=`Snapshot ${D.ts} · ${D.ncpu} cores · ${G(D.mem_total)} GiB RAM · swap ${G(D.swap_used)} / ${G(D.swap_total)} GiB used · load ${D.load}`;
+  h1.textContent=`CPU — ${D.cpu_total.toFixed(0)}% of ${D.ncpu*100}% (by app → process)`;
+  p1.textContent="Area = ps %CPU (100% = one core).";
+  h2.textContent=`Memory — ${G(D.mem_total)} GiB: ${D.extra.map(e=>e.label+" "+G(e.mib)).join(" + ")} GiB, process RSS only ${G(D.rss)} GiB`;
+  p2.textContent=D.note;
+  const go=()=>{draw(cpu,D.cpu,fc);draw(mem,D.mem,fm)};go();addEventListener("resize",go)});
+</script>
