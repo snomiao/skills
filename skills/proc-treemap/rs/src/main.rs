@@ -1,22 +1,26 @@
-//! proc-treemap: serves the treemap page and streams process snapshots over SSE.
+//! proc-treemap: one treemap of CPU / memory / disk I/O / network, every value as % of that
+//! resource's capacity. Serves the built page (web/dist/index.html) and streams snapshots over a
+//! WebSocket.
 //!
-//!   proc-treemap [--port 5251] [--interval 1] [--bind 127.0.0.1]
+//!   proc-treemap [--port 5251] [--bind 127.0.0.1] [--interval 1] [--disk-mbps 3000] [--net-mbps 1000]
 //!
-//! GET /            page (embedded assets/index.html)
-//! GET /events      text/event-stream, one JSON snapshot per interval
-//! GET /data.json   latest snapshot (also what the page falls back to)
+//! GET /          page            GET /ws         WebSocket, one JSON snapshot per interval
+//! GET /data.json latest snapshot (also what the page falls back to)
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+use std::time::{Duration, Instant};
+use sysinfo::{Disks, ProcessRefreshKind, ProcessesToUpdate, System};
+use tungstenite::{accept, Message};
 
-const INDEX: &str = include_str!("../../assets/index.html");
+const INDEX: &str = include_str!("../../web/dist/index.html");
+const MIB: f64 = 1048576.0;
 const ALIASES: [(&str, &str); 5] = [
     ("Chrome", "Google Chrome"),
     ("ChatGPT", "ChatGPT"),
@@ -24,11 +28,24 @@ const ALIASES: [(&str, &str); 5] = [
     ("com.docker.virtualization", "OrbStack"),
     ("Virtualization.VirtualMachine", "OrbStack"),
 ];
+const FLOOR_PCT: f64 = 0.08; // cells smaller than this (% of capacity) fold into "N small procs"
 
 struct Shared {
     snap: Mutex<(u64, String)>, // (sequence, json)
     cv: Condvar,
     clients: AtomicUsize,
+}
+
+/// pid -> (name, bytes_in/s, bytes_out/s), kept fresh by a background `nettop` stream (macOS).
+type NetMap = Arc<Mutex<HashMap<u32, (String, f64, f64)>>>;
+
+struct Row {
+    app: String,
+    label: String,
+    cpu: f64,
+    mem: f64,
+    disk: f64,
+    net: f64,
 }
 
 fn sh(cmd: &str, args: &[&str]) -> String {
@@ -50,155 +67,272 @@ fn app_of(path: &str, name: &str) -> String {
     name.to_string()
 }
 
-fn tree(procs: &[(String, String, f64, f64)], cpu: bool, extra: Vec<Value>) -> Value {
-    let floor = if cpu { 5.0 } else { 20.0 };
-    let mut groups: HashMap<&str, Vec<(String, f64)>> = HashMap::new();
-    for (app, label, c, m) in procs {
-        let v = if cpu { *c } else { *m };
+fn groups(rows: &[Row], pick: impl Fn(&Row) -> f64) -> (Vec<Value>, f64) {
+    let mut by_app: HashMap<&str, Vec<(String, f64)>> = HashMap::new();
+    for r in rows {
+        let v = pick(r);
         if v > 0.0 {
-            groups.entry(app).or_default().push((label.clone(), v));
+            by_app.entry(&r.app).or_default().push((r.label.clone(), v));
         }
     }
-    let mut kids: Vec<Value> = groups
+    let mut total = 0.0;
+    let out = by_app
         .into_iter()
         .map(|(app, mut v)| {
             v.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let mut cells: Vec<Value> = v.iter().filter(|x| x.1 >= floor).map(|x| json!({"name": x.0, "value": x.1})).collect();
-            let small: Vec<_> = v.iter().filter(|x| x.1 < floor).collect();
+            let mut cells: Vec<Value> = v.iter().filter(|x| x.1 >= FLOOR_PCT).map(|x| json!({"name": x.0, "value": x.1})).collect();
+            let small: Vec<_> = v.iter().filter(|x| x.1 < FLOOR_PCT).collect();
             if !small.is_empty() {
                 cells.push(json!({"name": format!("{} small procs", small.len()), "value": small.iter().map(|x| x.1).sum::<f64>()}));
             }
+            total += v.iter().map(|x| x.1).sum::<f64>();
             json!({"name": app, "children": cells})
         })
         .collect();
-    kids.extend(extra);
-    json!({"name": "root", "children": kids})
+    (out, total)
 }
 
-/// (mem_total, swap_total, swap_used, [(label, MiB)], note) in MiB
-fn memory(sys: &System, rss_mib: f64) -> (f64, f64, f64, Vec<(String, f64)>, String) {
-    let mem_total = sys.total_memory() as f64 / 1048576.0;
-    let (swap_total, swap_used) = (sys.total_swap() as f64 / 1048576.0, sys.used_swap() as f64 / 1048576.0);
-    let mut note;
-    let mut extra: Vec<(String, f64)>;
-    if cfg!(target_os = "macos") {
-        let page: f64 = sh("sysctl", &["-n", "hw.pagesize"]).trim().parse().unwrap_or(16384.0);
-        let vs = sh("vm_stat", &[]);
-        let get = |k: &str| -> f64 {
-            vs.lines().find(|l| l.contains(k)).and_then(|l| l.rsplit(':').next()).and_then(|v| v.trim().trim_end_matches('.').parse::<f64>().ok()).unwrap_or(0.0) * page / 1048576.0
+struct Sampler {
+    sys: System,
+    disks: Disks,
+    last: Instant,
+    tick: u64,
+    models: Vec<String>,
+    net: NetMap,
+    disk_bps: f64,
+    net_bps_dir: f64, // per direction
+}
+
+impl Sampler {
+    /// (used MiB, extra-label detail, note) for memory as the OS counts it, not as RSS sums it
+    fn used_mem_mib(&self) -> f64 {
+        let total = self.sys.total_memory() as f64 / MIB;
+        if cfg!(target_os = "macos") {
+            let page: f64 = sh("sysctl", &["-n", "hw.pagesize"]).trim().parse().unwrap_or(16384.0);
+            let vs = sh("vm_stat", &[]);
+            let get = |k: &str| -> f64 {
+                vs.lines().find(|l| l.starts_with(k)).and_then(|l| l.rsplit(':').next()).and_then(|v| v.trim().trim_end_matches('.').parse::<f64>().ok()).unwrap_or(0.0) * page / MIB
+            };
+            // Activity Monitor's "Memory Used" = app (anonymous) + wired + compressed
+            (get("Anonymous pages") + get("Pages wired down") + get("Pages occupied by compressor")).min(total)
+        } else {
+            total - self.sys.available_memory() as f64 / MIB
+        }
+    }
+
+    fn snapshot(&mut self) -> String {
+        let dt = self.last.elapsed().as_secs_f64().max(0.05);
+        self.last = Instant::now();
+        self.tick += 1;
+        self.sys.refresh_memory();
+        self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::everything());
+        if self.tick % 30 == 1 {
+            if let Ok(d) = Disks::new_with_refreshed_list() { self.disks = d; }
+        }
+        if self.tick % 5 == 1 {
+            self.models = sh("ollama", &["ps"]).lines().skip(1).filter_map(|l| l.split_whitespace().next().map(String::from)).collect();
+        }
+        let ncpu = thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
+        let mem_total = self.sys.total_memory() as f64 / MIB;
+        let net = self.net.lock().unwrap().clone();
+
+        let mut rows = Vec::new();
+        let mut seen_pids = std::collections::HashSet::new();
+        for (pid, p) in self.sys.processes() {
+            let name = p.name().to_string_lossy().into_owned();
+            let path = p.exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+            let exe: String = path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&name).chars().take(40).collect();
+            let du = p.disk_usage();
+            let (ni, no) = net.get(&pid.as_u32()).map(|x| (x.1, x.2)).unwrap_or((0.0, 0.0));
+            seen_pids.insert(pid.as_u32());
+            rows.push(Row {
+                app: app_of(&path, &name),
+                label: format!("{} [{}]", exe, pid.as_u32()),
+                cpu: p.cpu_usage() as f64 / ncpu,
+                mem: p.memory() as f64 / MIB / mem_total * 100.0,
+                disk: (du.read_bytes + du.written_bytes) as f64 / dt / self.disk_bps * 100.0,
+                net: (ni + no) / (2.0 * self.net_bps_dir) * 100.0,
+            });
+        }
+        // processes nettop knows that sysinfo didn't see (short-lived / not permitted)
+        for (pid, (name, ni, no)) in net.iter() {
+            if !seen_pids.contains(pid) && ni + no > 0.0 {
+                rows.push(Row { app: name.clone(), label: format!("{} [{}]", name, pid), cpu: 0.0, mem: 0.0, disk: 0.0, net: (ni + no) / (2.0 * self.net_bps_dir) * 100.0 });
+            }
+        }
+
+        let (cpu_g, cpu_pct) = groups(&rows, |r| r.cpu);
+        let (mut mem_g, rss_pct) = groups(&rows, |r| r.mem);
+        let (disk_g, disk_pct) = groups(&rows, |r| r.disk);
+        let (net_g, net_pct) = groups(&rows, |r| r.net);
+
+        // memory the OS counts as used but no process's RSS explains: kernel/wired/GPU + compressor
+        let used = self.used_mem_mib();
+        let other_pct = ((used / mem_total * 100.0) - rss_pct).max(0.0);
+        let other_name = if self.models.is_empty() { "wired / GPU / compressor".to_string() } else { format!("wired / GPU / compressor (ollama: {})", self.models.join(", ")) };
+        if other_pct > 0.0 {
+            mem_g.push(json!({"name": other_name, "special": 1, "children": [{"name": other_name, "value": other_pct}]}));
+        }
+        let mem_pct = rss_pct + other_pct;
+
+        let swap_total = self.sys.total_swap() as f64 / MIB;
+        let swap_used = self.sys.used_swap() as f64 / MIB;
+        let space = self.disks.iter().find(|d| d.mount_point().to_str() == Some("/System/Volumes/Data")).or_else(|| self.disks.iter().find(|d| d.mount_point().to_str() == Some("/"))).or_else(|| self.disks.first());
+        let (sp_total, sp_used) = space.map(|d| (d.total_space() as f64, (d.total_space() - d.available_space()) as f64)).unwrap_or((1.0, 0.0));
+        let la = System::load_average().unwrap_or(sysinfo::LoadAvg { one: 0.0, five: 0.0, fifteen: 0.0 });
+        let rate = |b: f64| if b >= 1e6 { format!("{:.1} MB/s", b / 1e6) } else { format!("{:.0} KB/s", b / 1e3) };
+        let gib = |m: f64| format!("{:.1} GiB", m / 1024.0);
+        let mut note = if cfg!(target_os = "macos") {
+            "Memory counts what the OS treats as used (app + wired + compressed); the grey cell is the part no process RSS explains.".to_string()
+        } else {
+            "Memory counts total minus available; the grey cell is kernel/cache no process RSS explains.".to_string()
         };
-        extra = vec![("wired".into(), get("Pages wired down")), ("compressor".into(), get("Pages occupied by compressor"))];
-        note = "Grey blocks are not any process's RSS. Wired = kernel + GPU/Metal (e.g. loaded model weights); compressor = compressed pages.".to_string();
-    } else {
-        let used = mem_total - sys.available_memory() as f64 / 1048576.0;
-        extra = vec![("kernel/cache".into(), (used - rss_mib).max(0.0))];
-        note = "Grey block = kernel, slab and page cache, which no process's RSS accounts for.".to_string();
+        if !cfg!(target_os = "macos") {
+            note += " Per-process network is only available on macOS.";
+        }
+
+        json!({
+            "ts": sh("date", &["+%F %T"]).trim(), "ncpu": ncpu as usize,
+            "load": format!("{:.1} {:.1} {:.1}", la.one, la.five, la.fifteen), "note": note,
+            "resources": [
+                {"id": "cpu", "name": "CPU", "pct": cpu_pct, "cap": ncpu * 100.0, "children": cpu_g},
+                {"id": "mem", "name": "Memory", "pct": mem_pct, "cap": mem_total, "children": mem_g},
+                {"id": "disk", "name": "Disk I/O", "pct": disk_pct, "cap": self.disk_bps, "children": disk_g},
+                {"id": "net", "name": "Network", "pct": net_pct, "cap": 2.0 * self.net_bps_dir, "children": net_g},
+            ],
+            "gauges": [
+                {"id": "cpu", "name": "CPU", "pct": cpu_pct, "detail": format!("{:.0}% of {:.0}%", cpu_pct * ncpu, ncpu * 100.0)},
+                {"id": "mem", "name": "Memory", "pct": mem_pct, "detail": format!("{} of {}", gib(used.max(rss_pct / 100.0 * mem_total)), gib(mem_total))},
+                {"id": "swap", "name": "Swap", "pct": if swap_total > 0.0 { swap_used / swap_total * 100.0 } else { 0.0 }, "detail": format!("{} of {}", gib(swap_used), gib(swap_total))},
+                {"id": "disk", "name": "Disk I/O", "pct": disk_pct, "detail": format!("{} of {}", rate(disk_pct / 100.0 * self.disk_bps), rate(self.disk_bps))},
+                {"id": "net", "name": "Network", "pct": net_pct, "detail": format!("{} of {}", rate(net_pct / 100.0 * 2.0 * self.net_bps_dir), rate(2.0 * self.net_bps_dir))},
+                {"id": "space", "name": "Disk space", "pct": sp_used / sp_total * 100.0, "detail": format!("{:.0} GB of {:.0} GB", sp_used / 1e9, sp_total / 1e9)},
+            ],
+        })
+        .to_string()
     }
-    // Models loaded in ollama live in wired/GPU memory, not in RSS.
-    let models: Vec<String> = sh("ollama", &["ps"]).lines().skip(1).filter_map(|l| l.split_whitespace().next().map(String::from)).collect();
-    if !models.is_empty() {
-        extra[0].0 += &format!(" (incl. ollama: {})", models.join(", "));
-        note += &format!(" Ollama currently has {} loaded.", models.join(", "));
-    }
-    (mem_total, swap_total, swap_used, extra, note)
 }
 
-fn snapshot(sys: &mut System) -> String {
-    sys.refresh_memory();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::everything());
-    let mut procs = Vec::new();
-    for (pid, p) in sys.processes() {
-        let name = p.name().to_string_lossy().into_owned();
-        let path = p.exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-        let app = app_of(&path, &name);
-        let exe = path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&name);
-        let exe: String = exe.chars().take(40).collect();
-        procs.push((app, format!("{} [{}]", exe, pid.as_u32()), p.cpu_usage() as f64, p.memory() as f64 / 1048576.0));
-    }
-    let rss: f64 = procs.iter().map(|p| p.3).sum();
-    let cpu_total: f64 = procs.iter().map(|p| p.2).sum();
-    let (mem_total, swap_total, swap_used, extra, note) = memory(sys, rss);
-    let mem_extra = extra.iter().map(|(l, m)| json!({"name": l, "children": [{"name": l, "value": m}], "special": 1})).collect();
-    let la = System::load_average().unwrap_or(sysinfo::LoadAvg { one: 0.0, five: 0.0, fifteen: 0.0 });
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    json!({
-        "cpu": tree(&procs, true, vec![]), "mem": tree(&procs, false, mem_extra),
-        "ts": sh("date", &["+%F %T"]).trim(), "epoch": ts,
-        "ncpu": thread::available_parallelism().map(|n| n.get()).unwrap_or(1), "mem_total": mem_total, "swap_total": swap_total, "swap_used": swap_used,
-        "load": format!("{:.1} {:.1} {:.1}", la.one, la.five, la.fifteen),
-        "extra": extra.iter().map(|(l, m)| json!({"label": l, "mib": m})).collect::<Vec<_>>(),
-        "rss": rss, "cpu_total": cpu_total, "note": note,
-    })
-    .to_string()
-}
-
-fn handle(mut s: TcpStream, sh_: Arc<Shared>) {
-    let mut line = String::new();
-    if BufReader::new(&s).read_line(&mut line).is_err() {
+/// Stream `nettop` deltas into `map` (macOS). The first block is cumulative, so it is skipped.
+fn spawn_nettop(map: NetMap, secs: u64) {
+    if !cfg!(target_os = "macos") {
         return;
     }
-    let path = line.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
-    let _ = s.set_nodelay(true);
-    match path.as_str() {
-        "/events" => {
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n");
-            sh_.clients.fetch_add(1, Relaxed);
-            let mut seen = 0;
-            loop {
-                let mut g = sh_.snap.lock().unwrap();
-                while g.0 == seen {
-                    g = sh_.cv.wait_timeout(g, Duration::from_secs(15)).unwrap().0;
-                    if g.0 == seen {
-                        // keep-alive comment; also detects closed peers
-                        drop(g);
-                        if s.write_all(b": ping\n\n").is_err() { sh_.clients.fetch_sub(1, Relaxed); return; }
-                        g = sh_.snap.lock().unwrap();
+    thread::spawn(move || {
+        let child = Command::new("nettop").args(["-P", "-d", "-s", &secs.to_string(), "-L", "0", "-J", "bytes_in,bytes_out", "-x"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+        let Ok(mut child) = child else { return };
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (mut blocks, mut cur): (u32, HashMap<u32, (String, f64, f64)>) = (0, HashMap::new());
+        for line in out.lines().map_while(Result::ok) {
+            if line.starts_with(',') {
+                if blocks >= 2 {
+                    *map.lock().unwrap() = std::mem::take(&mut cur);
+                }
+                cur.clear();
+                blocks += 1;
+            } else {
+                let f: Vec<&str> = line.split(',').collect();
+                if f.len() >= 3 {
+                    if let Some((name, pid)) = f[0].rsplit_once('.') {
+                        if let (Ok(pid), Ok(i), Ok(o)) = (pid.parse::<u32>(), f[1].parse::<f64>(), f[2].parse::<f64>()) {
+                            cur.insert(pid, (name.to_string(), i / secs as f64, o / secs as f64));
+                        }
                     }
                 }
-                seen = g.0;
-                let msg = format!("data: {}\n\n", g.1);
-                drop(g);
-                if s.write_all(msg.as_bytes()).is_err() {
-                    break;
-                }
             }
-            sh_.clients.fetch_sub(1, Relaxed);
         }
-        "/data.json" => {
-            let body = sh_.snap.lock().unwrap().1.clone();
-            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+    });
+}
+
+fn handle(s: TcpStream, shared: Arc<Shared>) {
+    // Peek (don't consume) the request head so a WebSocket upgrade can be handed to tungstenite intact.
+    let mut buf = [0u8; 4096];
+    let mut head = String::new();
+    for _ in 0..40 {
+        let n = s.peek(&mut buf).unwrap_or(0);
+        head = String::from_utf8_lossy(&buf[..n]).into_owned();
+        if head.contains("\r\n\r\n") || n == 0 {
+            break;
         }
-        "/" | "/index.html" => {
-            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", INDEX.len(), INDEX);
-        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+    let is_ws = head.to_ascii_lowercase().contains("upgrade: websocket");
+    if is_ws && path.ends_with("/ws") {
+        return serve_ws(s, shared);
+    }
+    let mut s = s;
+    let _ = s.read(&mut buf); // consume the request
+    let (ctype, body) = match path.as_str() {
+        "/data.json" => ("application/json", shared.snap.lock().unwrap().1.clone()),
+        "/" | "/index.html" => ("text/html; charset=utf-8", INDEX.to_string()),
         _ => {
             let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+    };
+    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+}
+
+fn serve_ws(s: TcpStream, shared: Arc<Shared>) {
+    let _ = s.set_nodelay(true);
+    let Ok(mut ws) = accept(s) else { return };
+    let _ = ws.get_ref().set_read_timeout(Some(Duration::from_millis(5)));
+    shared.clients.fetch_add(1, Relaxed);
+    let mut seen = 0u64;
+    loop {
+        let msg = {
+            let mut g = shared.snap.lock().unwrap();
+            if g.0 == seen {
+                g = shared.cv.wait_timeout(g, Duration::from_millis(250)).unwrap().0;
+            }
+            if g.0 != seen { seen = g.0; Some(g.1.clone()) } else { None }
+        };
+        if let Some(m) = msg {
+            if ws.send(Message::text(m)).is_err() {
+                break;
+            }
+        }
+        // read side: answers pings and notices the browser closing
+        match ws.read() {
+            Ok(Message::Close(_)) => break,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(_) => break,
         }
     }
+    shared.clients.fetch_sub(1, Relaxed);
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let opt = |k: &str, d: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned().unwrap_or(d.to_string());
     let (port, bind) = (opt("--port", "5251"), opt("--bind", "127.0.0.1"));
-    let interval = Duration::from_secs_f64(opt("--interval", "1").parse().unwrap_or(2.0));
+    let interval_s: f64 = opt("--interval", "1").parse().unwrap_or(1.0);
+    let interval = Duration::from_secs_f64(interval_s);
+    let disk_bps = opt("--disk-mbps", "3000").parse::<f64>().unwrap_or(3000.0) * 1e6;
+    let net_bps_dir = opt("--net-mbps", "1000").parse::<f64>().unwrap_or(1000.0) * 1e6 / 8.0;
 
+    let net: NetMap = Arc::new(Mutex::new(HashMap::new()));
+    spawn_nettop(net.clone(), interval_s.round().max(1.0) as u64);
     let shared = Arc::new(Shared { snap: Mutex::new((0, "{}".into())), cv: Condvar::new(), clients: AtomicUsize::new(0) });
-    let mut sys = System::new().expect("sysinfo");
-    let first = { sys.refresh_processes(ProcessesToUpdate::All, true); thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL); snapshot(&mut sys) };
+    let mut sp = Sampler { sys: System::new().expect("sysinfo"), disks: Disks::new_with_refreshed_list().expect("disks"), last: Instant::now(), tick: 0, models: vec![], net, disk_bps, net_bps_dir };
+    sp.sys.refresh_processes(ProcessesToUpdate::All, true);
+    thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    let first = sp.snapshot();
     *shared.snap.lock().unwrap() = (1, first);
 
     let sampler = shared.clone();
     thread::spawn(move || loop {
         thread::sleep(interval);
-        let j = snapshot(&mut sys);
+        let j = sp.snapshot();
         let mut g = sampler.snap.lock().unwrap();
         *g = (g.0 + 1, j);
         sampler.cv.notify_all();
     });
 
     let l = TcpListener::bind(format!("{bind}:{port}")).expect("bind");
-    eprintln!("proc-treemap on http://{bind}:{port}/  (every {interval:?})");
+    eprintln!("proc-treemap on http://{bind}:{port}/  (every {interval:?}; disk ceiling {:.0} MB/s, net {:.0} Mbit/s per direction)", disk_bps / 1e6, net_bps_dir * 8.0 / 1e6);
     for s in l.incoming().flatten() {
         let sh_ = shared.clone();
         thread::spawn(move || handle(s, sh_));

@@ -1,11 +1,14 @@
 ---
 name: proc-treemap
-description: Break down CPU and memory usage per app and per process and show it as two interactive treemaps in the browser. Use when the user asks "what is eating my CPU/RAM", "breakdown cpu/mem usage", "why is my machine slow", or wants a treemap/visual of process usage. Also explains memory that per-process RSS misses (wired/GPU, compressor, swap).
+description: Show where CPU, memory, disk I/O and network go as ONE live treemap, every value as % of that resource's capacity, so whichever resource is near its limit stands out. Use when the user asks "what is eating my CPU/RAM/disk/network", "breakdown resource usage", "why is my machine slow", or wants a live treemap of process usage. Explains memory that per-process RSS misses (wired/GPU, compressor, swap).
 ---
 
-# proc-treemap - CPU / memory treemap per process
+# proc-treemap - one live treemap of CPU / memory / disk / network
 
-Renders two treemaps (CPU, memory), grouped app → process, either **live** (Rust server streaming over SSE every 1 s) or as a one-shot snapshot (Python). Memory also gets grey blocks for what no process owns (macOS wired + compressor, Linux kernel/cache), because RSS alone can add up to a fraction of RAM (e.g. a 25 GB model on the GPU shows up as *wired*, not RSS).
+All four resources share one metric, **% of capacity**, so they share one area scale: a resource near its limit becomes a big red-framed block, an idle one shrinks. Inside each: app → process. A gauge row on top adds Swap and Disk space, which have no per-process split but are the usual walls (full swap ⇒ everything slows).
+
+- Rust server (`rs/`): samples with `sysinfo`, per-process network from a `nettop` stream (macOS), pushes one JSON snapshot per second over a **WebSocket** (`/ws`); also `/data.json`.
+- Vite + d3 frontend (`web/`): keyed cells animate between frames (1 s samples, 2 s linear transitions). `bun run build` produces one self-contained `web/dist/index.html` (d3 bundled, offline) that the Rust binary embeds.
 
 ## Workflow
 
@@ -13,42 +16,40 @@ Renders two treemaps (CPU, memory), grouped app → process, either **live** (Ru
 
 ```bash
 uptime
-top -l 1 -n 0 | grep -E "CPU usage|PhysMem"      # macOS; on Linux: top -bn1 | head -5
-sysctl vm.swapusage                              # macOS swap; Linux: free -m
-ps -Aceo pid,pcpu,pmem,rss,comm -r | head -16    # top CPU
-ps -Aceo pid,pcpu,pmem,rss,comm -m | head -16    # top memory
+top -l 1 -n 0 | grep -E "CPU usage|PhysMem"      # macOS; Linux: top -bn1 | head -5
+sysctl vm.swapusage                              # macOS; Linux: free -m
+ps -Aceo pid,pcpu,pmem,rss,comm -r | head -16    # top CPU   (-m for top memory)
 ```
 
-Heavy **sys** CPU time + a nearly full swap means memory pressure, not a busy app.
+Heavy **sys** CPU time + nearly full swap means memory pressure, not a busy app.
 
-### 2. Run it
-
-**Realtime (preferred): Rust server, one small binary, SSE.**
+### 2. Run the live view
 
 ```bash
-cd <skill-dir>/rs && cargo build --release
-./target/release/proc-treemap --port 5251 --interval 1     # --bind 127.0.0.1 by default
-open http://127.0.0.1:5251/                                 # xdg-open on Linux; header shows "● LIVE"
+cd <skill-dir>/rs && cargo build --release        # embeds web/dist/index.html
+./target/release/proc-treemap --port 5251         # --interval 1 --disk-mbps 3000 --net-mbps 1000 --bind 127.0.0.1
+open http://127.0.0.1:5251/                       # xdg-open on Linux; header shows "● LIVE"
 ```
 
-Serves `/` (page, embedded in the binary), `/events` (SSE, one JSON snapshot per interval) and `/data.json` (latest snapshot). The page falls back to `data.json` if SSE is unavailable.
+Disk and network have no fixed ceiling, so their % is relative to **assumed** capacities: `--disk-mbps` (default 3000 MB/s) and `--net-mbps` (link speed per direction, default 1000 Mbit/s; in+out are counted against both directions). Set them to the machine's real numbers or the percentages mislead.
 
-**One-shot snapshot (no Rust needed): Python.**
+Share it by putting it behind what the user already uses, e.g. `tailscale serve --bg --set-path /treemap http://127.0.0.1:5251` (WebSocket passes through; the page uses a relative `ws` URL so a path prefix works). Follow user/project instructions on which browser or profile to open it in. Stop the server when done.
+
+### 3. Change the frontend (HMR)
 
 ```bash
-python3 -I <skill-dir>/scripts/gen.py /path/to/outdir
-cd /path/to/outdir && python3 -m http.server 5251 --bind 127.0.0.1 &   # fetch() needs http, not file://
+cd <skill-dir>/web && bun install
+bun run dev        # Vite on :5173 with HMR, proxies /ws and /data.json to the Rust server on :5251
+bun run build      # rewrite dist/index.html, then `cargo build --release` to re-embed it
 ```
 
-### 3. Share / show
-
-If the user wants it reachable from other devices, put it behind whatever they already use (e.g. `tailscale serve --bg --set-path /treemap http://127.0.0.1:5251`; SSE passes through). Follow any project/user instructions on which browser or profile to open it in. Stop the server when done.
+Commit `web/dist/index.html` so `cargo build` works without node.
 
 ### 4. Report
 
-Lead with the cause, not the chart: top apps by CPU, the RSS-vs-wired/compressor gap, swap used. Then offer concrete options, recommended first, e.g.:
+Lead with the cause, not the chart: which resource is near its limit (swap / memory first), top apps in it, and the RSS-vs-wired gap. Then offer concrete options, recommended first, e.g.:
 
-- unload a loaded model (`ollama stop <model>`) if the wired block is a model;
+- unload a loaded model (`ollama stop <model>`) if the grey wired/GPU cell is a model;
 - close the heaviest Chrome renderers/tabs;
 - shrink VM / container memory limits (OrbStack, Docker).
 
@@ -56,7 +57,7 @@ Don't kill processes or unload models without asking.
 
 ## Notes
 
-- `%CPU` from `ps` is per-core (100% = one core), so totals can exceed 100%.
-- `%CPU` is sampled between two refreshes, so the Rust server's first frame is delayed ~0.2 s and later frames reflect the last interval.
-- Processes under a size floor are folded into "N small procs" per app to keep the map readable.
-- RSS double-counts shared pages; treat per-process memory as approximate.
+- Memory total is what the OS counts as used (macOS: anonymous + wired + compressed; Linux: total − available); process RSS only explains part of it, the rest is the grey "wired / GPU / compressor" cell (loaded ollama models are named there).
+- `%CPU` is per-core in `ps`; here it is divided by core count so 100% = every core busy. Per-process disk I/O is bytes read+written since the previous sample.
+- Per-process network is macOS-only (`nettop`); on Linux the Network block stays empty. The first network frame appears ~3 s after start.
+- Cells under 0.08% of capacity fold into "N small procs" per app. RSS double-counts shared pages, so per-process memory is approximate.

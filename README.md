@@ -27,13 +27,14 @@ Systematically works through all PR issues in priority order, committing each fi
 
 ### proc-treemap
 
-Show where CPU and memory go as two interactive treemaps (app → process):
+One live treemap of **CPU, memory, disk I/O and network**, every value as % of that resource's capacity, so whatever is near its limit stands out:
 
-- **CPU** → per-process `%CPU`, grouped by app (Chrome renderers, VMs, bun/node...)
-- **Memory** → per-process RSS **plus** the memory no process owns (macOS wired/GPU model weights, compressor; Linux kernel/cache)
-- **Context** → swap used, load average, loaded ollama models
+- **Unified metric** → a saturated resource becomes a big red-framed block; gauges add swap and disk space
+- **Per process** → resource → app → process, with the memory no process owns (wired/GPU, compressor) as its own cell
+- **Realtime** → Rust server pushing snapshots over a WebSocket every second, d3 treemap animating between frames
+- **Vite frontend** with HMR for development; the build is a single file embedded in the Rust binary
 
-**Realtime** via a small Rust server (SSE, updates every 1 s), or a stdlib-only Python one-shot snapshot. macOS and Linux.
+macOS and Linux (per-process network is macOS-only).
 
 ## Install
 
@@ -66,9 +67,8 @@ skills/heal-pr/
 
 skills/proc-treemap/
 ├── SKILL.md                     # CPU/memory breakdown workflow for Claude
-├── assets/index.html            # Dependency-free treemap page
-├── rs/                          # Rust realtime server (sysinfo + SSE)
-└── scripts/gen.py               # One-shot snapshot -> data.json (macOS/Linux)
+├── rs/                          # Rust server (sysinfo, nettop, WebSocket)
+└── web/                         # Vite + d3 frontend (dist/index.html is embedded by rs/)
 ```
 
 ## License
