@@ -92,6 +92,16 @@ fn groups(rows: &[Row], pick: impl Fn(&Row) -> f64) -> (Vec<Value>, f64) {
     (out, total)
 }
 
+/// One resource block: consumers plus an "idle" cell for the unused headroom, so every block
+/// stands for 100% of its capacity.
+fn res(id: &str, name: &str, pct: f64, cap: f64, mut children: Vec<Value>) -> Value {
+    let idle = (100.0 - pct).max(0.0);
+    if idle > 0.0 {
+        children.push(json!({"name": "idle", "idle": 1, "children": [{"name": "idle", "value": idle}]}));
+    }
+    json!({"id": id, "name": name, "pct": pct, "cap": cap, "children": children})
+}
+
 struct Sampler {
     sys: System,
     disks: Disks,
@@ -179,6 +189,8 @@ impl Sampler {
         let swap_used = self.sys.used_swap() as f64 / MIB;
         let space = self.disks.iter().find(|d| d.mount_point().to_str() == Some("/System/Volumes/Data")).or_else(|| self.disks.iter().find(|d| d.mount_point().to_str() == Some("/"))).or_else(|| self.disks.first());
         let (sp_total, sp_used) = space.map(|d| (d.total_space() as f64, (d.total_space() - d.available_space()) as f64)).unwrap_or((1.0, 0.0));
+        let swap_pct = if swap_total > 0.0 { swap_used / swap_total * 100.0 } else { 0.0 };
+        let space_pct = sp_used / sp_total * 100.0;
         let la = System::load_average().unwrap_or(sysinfo::LoadAvg { one: 0.0, five: 0.0, fifteen: 0.0 });
         let rate = |b: f64| if b >= 1e6 { format!("{:.1} MB/s", b / 1e6) } else { format!("{:.0} KB/s", b / 1e3) };
         let gib = |m: f64| format!("{:.1} GiB", m / 1024.0);
@@ -195,18 +207,20 @@ impl Sampler {
             "ts": sh("date", &["+%F %T"]).trim(), "ncpu": ncpu as usize,
             "load": format!("{:.1} {:.1} {:.1}", la.one, la.five, la.fifteen), "note": note,
             "resources": [
-                {"id": "cpu", "name": "CPU", "pct": cpu_pct, "cap": ncpu * 100.0, "children": cpu_g},
-                {"id": "mem", "name": "Memory", "pct": mem_pct, "cap": mem_total, "children": mem_g},
-                {"id": "disk", "name": "Disk I/O", "pct": disk_pct, "cap": self.disk_bps, "children": disk_g},
-                {"id": "net", "name": "Network", "pct": net_pct, "cap": 2.0 * self.net_bps_dir, "children": net_g},
+                res("cpu", "CPU", cpu_pct, ncpu * 100.0, cpu_g),
+                res("mem", "Memory", mem_pct, mem_total, mem_g),
+                res("swap", "Swap", swap_pct, swap_total, vec![json!({"name": "swap used", "children": [{"name": "swap used", "value": swap_pct}]})]),
+                res("disk", "Disk I/O", disk_pct, self.disk_bps, disk_g),
+                res("net", "Network", net_pct, 2.0 * self.net_bps_dir, net_g),
+                res("space", "Disk space", space_pct, sp_total, vec![json!({"name": "files", "children": [{"name": "files", "value": space_pct}]})]),
             ],
             "gauges": [
                 {"id": "cpu", "name": "CPU", "pct": cpu_pct, "detail": format!("{:.0}% of {:.0}%", cpu_pct * ncpu, ncpu * 100.0)},
                 {"id": "mem", "name": "Memory", "pct": mem_pct, "detail": format!("{} of {}", gib(used.max(rss_pct / 100.0 * mem_total)), gib(mem_total))},
-                {"id": "swap", "name": "Swap", "pct": if swap_total > 0.0 { swap_used / swap_total * 100.0 } else { 0.0 }, "detail": format!("{} of {}", gib(swap_used), gib(swap_total))},
+                {"id": "swap", "name": "Swap", "pct": swap_pct, "detail": format!("{} of {}", gib(swap_used), gib(swap_total))},
                 {"id": "disk", "name": "Disk I/O", "pct": disk_pct, "detail": format!("{} of {}", rate(disk_pct / 100.0 * self.disk_bps), rate(self.disk_bps))},
                 {"id": "net", "name": "Network", "pct": net_pct, "detail": format!("{} of {}", rate(net_pct / 100.0 * 2.0 * self.net_bps_dir), rate(2.0 * self.net_bps_dir))},
-                {"id": "space", "name": "Disk space", "pct": sp_used / sp_total * 100.0, "detail": format!("{:.0} GB of {:.0} GB", sp_used / 1e9, sp_total / 1e9)},
+                {"id": "space", "name": "Disk space", "pct": space_pct, "detail": format!("{:.0} GB of {:.0} GB", sp_used / 1e9, sp_total / 1e9)},
             ],
         })
         .to_string()

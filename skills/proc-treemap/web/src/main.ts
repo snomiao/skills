@@ -2,7 +2,7 @@ import "./style.css";
 import * as d3 from "d3";
 
 type Leaf = { name: string; value: number };
-type Group = { name: string; special?: number; children: Leaf[] };
+type Group = { name: string; special?: number; idle?: number; children: Leaf[] };
 type Resource = { id: string; name: string; pct: number; cap: number; children: Group[] };
 type Gauge = { id: string; name: string; pct: number; detail: string };
 type Snap = { ts: string; ncpu: number; load: string; note: string; resources: Resource[]; gauges: Gauge[] };
@@ -19,10 +19,11 @@ const fmtBytes = (b: number) => (b >= 1e9 ? (b / 1e9).toFixed(1) + " GB/s" : b >
 const fmtMem = (m: number) => (m >= 1024 ? (m / 1024).toFixed(1) + " GiB" : m.toFixed(0) + " MiB");
 const native = (id: string, pct: number, cap: number) => {
   const v = (pct / 100) * cap;
-  return id === "cpu" ? (v / 100).toFixed(2) + " cores" : id === "mem" ? fmtMem(v) : fmtBytes(v);
+  return id === "cpu" ? (v / 100).toFixed(2) + " cores" : id === "mem" || id === "swap" ? fmtMem(v) : id === "space" ? (v / 1e9).toFixed(0) + " GB" : fmtBytes(v);
 };
 
 const palette = [...d3.schemeTableau10, "#6c7a89", "#a0522d"];
+const IDLE_BG = "repeating-linear-gradient(45deg,rgba(128,128,128,.30) 0 6px,rgba(128,128,128,.16) 6px 12px)";
 const appColor = new Map<string, string>();
 const colorOf = (app: string, special?: number) => {
   if (special) return "#555";
@@ -64,6 +65,7 @@ function drawTreemap(S: Snap, dur: number) {
   const key = (d: any) => (d.depth === 1 ? "r:" + d.data.id : d.depth === 2 ? `a:${d.data.rid}/${d.data.name}` : `p:${d.data.rid}/${d.parent.data.name}/${d.data.name}`);
   const bg = (d: any) => {
     if (d.depth === 1) return sevHex(d.data.pct);
+    if (d.data.idle || d.parent.data.idle) return IDLE_BG;
     const app = d.depth === 2 ? d : d.parent;
     const c = d3.color(colorOf(app.data.name, app.data.special))!;
     return d.depth === 2 ? c.formatHex() : (c as d3.RGBColor).darker(Math.min(app.children!.indexOf(d), 6) * 0.12).formatHex();
@@ -72,14 +74,14 @@ function drawTreemap(S: Snap, dur: number) {
   const text = (d: any) => {
     const w = d.x1 - d.x0, hh = d.y1 - d.y0;
     if (d.depth === 1) return hh > 40 && w > 90 ? `${d.data.name}  ${d.data.pct.toFixed(d.data.pct < 10 ? 1 : 0)}%  ·  ${native(d.data.id, d.data.pct, d.data.cap)}` : "";
-    if (d.depth === 2) return big(d) ? clean(d.data.name) : "";
+    if (d.depth === 2) return big(d) && !d.data.idle ? clean(d.data.name) : "";
     return w > 46 && hh > 26 ? clean(d.data.name) + "\n" + native(rid(d), d.value, cap(d)) : "";
   };
   const t = d3.transition().duration(reduce ? 0 : dur).ease(d3.easeLinear);
   const geo = (s: any) => s.style("left", (d: any) => d.x0 + "px").style("top", (d: any) => d.y0 + "px")
     .style("width", (d: any) => Math.max(0, d.x1 - d.x0) + "px").style("height", (d: any) => Math.max(0, d.y1 - d.y0) + "px").style("background", bg);
   d3.select(el).selectAll<HTMLDivElement, any>("div.n").data(nodes, key).join(
-    (enter) => { const e = enter.append("div").attr("class", (d: any) => "n " + ["", "r", "a", "p"][d.depth]).style("opacity", 0); e.append("div").attr("class", "lbl"); geo(e); e.transition(t).style("opacity", 1); return e; },
+    (enter) => { const e = enter.append("div").attr("class", (d: any) => "n " + ["", "r", "a", "p"][d.depth] + (d.data.idle || d.parent?.data.idle ? " idle" : "")).style("opacity", 0); e.append("div").attr("class", "lbl"); geo(e); e.transition(t).style("opacity", 1); return e; },
     (update) => { update.transition(t).call(geo); return update; },
     (exit) => exit.transition(t).style("opacity", 0).remove(),
   ).order().attr("title", (d: any) => `${clean(d.data.name)} — ${d.value!.toFixed(2)}% of ${S.resources.find((r) => r.id === rid(d))!.name}`).select(".lbl").text(text);

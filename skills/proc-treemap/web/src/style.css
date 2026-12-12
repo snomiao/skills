@@ -16,3 +16,4 @@ h1{font-size:18px;margin:0}header p,#note{color:var(--mut);margin:2px 0 10px}
 .lbl{white-space:pre-line;pointer-events:none}
 .n.r .lbl{font-weight:700;font-size:13px;padding:1px 4px;white-space:nowrap}
 .n.a .lbl{font-weight:600;font-size:11px;padding:0 3px;white-space:nowrap}
+.n.idle{color:var(--mut);text-shadow:none}.n.p.idle{border-color:rgba(128,128,128,.25)}
