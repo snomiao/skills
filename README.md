@@ -33,7 +33,7 @@ Show where CPU and memory go as two interactive treemaps (app → process):
 - **Memory** → per-process RSS **plus** the memory no process owns (macOS wired/GPU model weights, compressor; Linux kernel/cache)
 - **Context** → swap used, load average, loaded ollama models
 
-Stdlib-only Python, macOS and Linux.
+**Realtime** via a small Rust server (SSE, updates every 2 s), or a stdlib-only Python one-shot snapshot. macOS and Linux.
 
 ## Install
 
@@ -67,7 +67,8 @@ skills/heal-pr/
 skills/proc-treemap/
 ├── SKILL.md                     # CPU/memory breakdown workflow for Claude
 ├── assets/index.html            # Dependency-free treemap page
-└── scripts/gen.py               # Snapshot processes -> data.json (macOS/Linux)
+├── rs/                          # Rust realtime server (sysinfo + SSE)
+└── scripts/gen.py               # One-shot snapshot -> data.json (macOS/Linux)
 ```
 
 ## License

@@ -5,7 +5,7 @@ description: Break down CPU and memory usage per app and per process and show it
 
 # proc-treemap - CPU / memory treemap per process
 
-Takes a snapshot of every process and renders two treemaps (CPU, memory), grouped app → process. Memory also gets grey blocks for what no process owns (macOS wired + compressor, Linux kernel/cache), because RSS alone can add up to a fraction of RAM (e.g. a 25 GB model on the GPU shows up as *wired*, not RSS).
+Renders two treemaps (CPU, memory), grouped app → process, either **live** (Rust server streaming over SSE every 2 s) or as a one-shot snapshot (Python). Memory also gets grey blocks for what no process owns (macOS wired + compressor, Linux kernel/cache), because RSS alone can add up to a fraction of RAM (e.g. a 25 GB model on the GPU shows up as *wired*, not RSS).
 
 ## Workflow
 
@@ -21,22 +21,28 @@ ps -Aceo pid,pcpu,pmem,rss,comm -m | head -16    # top memory
 
 Heavy **sys** CPU time + a nearly full swap means memory pressure, not a busy app.
 
-### 2. Generate the treemaps
+### 2. Run it
+
+**Realtime (preferred): Rust server, one small binary, SSE.**
+
+```bash
+cd <skill-dir>/rs && cargo build --release
+./target/release/proc-treemap --port 5251 --interval 2     # --bind 127.0.0.1 by default
+open http://127.0.0.1:5251/                                 # xdg-open on Linux; header shows "● LIVE"
+```
+
+Serves `/` (page, embedded in the binary), `/events` (SSE, one JSON snapshot per interval) and `/data.json` (latest snapshot). The page falls back to `data.json` if SSE is unavailable.
+
+**One-shot snapshot (no Rust needed): Python.**
 
 ```bash
 python3 -I <skill-dir>/scripts/gen.py /path/to/outdir
-```
-
-Writes `index.html` + `data.json` (a snapshot; rerun to refresh). Stdlib only; macOS and Linux.
-
-### 3. Serve and show
-
-```bash
 cd /path/to/outdir && python3 -m http.server 5251 --bind 127.0.0.1 &   # fetch() needs http, not file://
-open http://127.0.0.1:5251/            # macOS; xdg-open on Linux
 ```
 
-If the user wants it reachable from other devices, put it behind whatever they already use (e.g. `tailscale serve --bg --set-path /treemap http://127.0.0.1:5251`). Follow any project/user instructions on which browser or profile to open it in.
+### 3. Share / show
+
+If the user wants it reachable from other devices, put it behind whatever they already use (e.g. `tailscale serve --bg --set-path /treemap http://127.0.0.1:5251`; SSE passes through). Follow any project/user instructions on which browser or profile to open it in. Stop the server when done.
 
 ### 4. Report
 
@@ -51,5 +57,6 @@ Don't kill processes or unload models without asking.
 ## Notes
 
 - `%CPU` from `ps` is per-core (100% = one core), so totals can exceed 100%.
+- `%CPU` is sampled between two refreshes, so the Rust server's first frame is delayed ~0.2 s and later frames reflect the last interval.
 - Processes under a size floor are folded into "N small procs" per app to keep the map readable.
 - RSS double-counts shared pages; treat per-process memory as approximate.

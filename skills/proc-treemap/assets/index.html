@@ -38,13 +38,22 @@ function draw(el,root,fmt){
       if(c.w>46&&c.h>26)e.textContent=c.i.name.replace(/ \[\d+\]$/,"")+"\n"+fmt(c.i.value),e.style.whiteSpace="pre-line";
       d.appendChild(e)});
     el.appendChild(d)})}
-fetch("data.json?"+Date.now()).then(r=>r.json()).then(D=>{
-  const fc=v=>v.toFixed(1)+"%",fm=v=>v>=1024?(v/1024).toFixed(1)+" GiB":v.toFixed(0)+" MiB";
-  const G=v=>(v/1024).toFixed(1);
-  ts.textContent=`Snapshot ${D.ts} · ${D.ncpu} cores · ${G(D.mem_total)} GiB RAM · swap ${G(D.swap_used)} / ${G(D.swap_total)} GiB used · load ${D.load}`;
+const fc=v=>v.toFixed(1)+"%",fm=v=>v>=1024?(v/1024).toFixed(1)+" GiB":v.toFixed(0)+" MiB";
+const G=v=>(v/1024).toFixed(1);
+let last;
+function render(D){last=D;
+  ts.textContent=`${live?"● LIVE":"Snapshot"} ${D.ts} · ${D.ncpu} cores · ${G(D.mem_total)} GiB RAM · swap ${G(D.swap_used)} / ${G(D.swap_total)} GiB used · load ${D.load}`;
   h1.textContent=`CPU — ${D.cpu_total.toFixed(0)}% of ${D.ncpu*100}% (by app → process)`;
   p1.textContent="Area = ps %CPU (100% = one core).";
   h2.textContent=`Memory — ${G(D.mem_total)} GiB: ${D.extra.map(e=>e.label+" "+G(e.mib)).join(" + ")} GiB, process RSS only ${G(D.rss)} GiB`;
   p2.textContent=D.note;
-  const go=()=>{draw(cpu,D.cpu,fc);draw(mem,D.mem,fm)};go();addEventListener("resize",go)});
+  draw(cpu,D.cpu,fc);draw(mem,D.mem,fm)}
+let live=false;
+addEventListener("resize",()=>last&&render(last));
+// Realtime when served by the Rust server (/events, SSE); otherwise a one-shot data.json snapshot.
+if(window.EventSource&&location.protocol.startsWith("http")){
+  const es=new EventSource("events");
+  es.onmessage=e=>{live=true;render(JSON.parse(e.data))};
+  es.onerror=()=>{if(!live){es.close();fetch("data.json?"+Date.now()).then(r=>r.json()).then(render)}else live=false};
+}else fetch("data.json?"+Date.now()).then(r=>r.json()).then(render);
 </script>
