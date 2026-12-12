@@ -30,6 +30,14 @@ const ALIASES: [(&str, &str); 5] = [
     ("com.docker.virtualization", "OrbStack"),
     ("Virtualization.VirtualMachine", "OrbStack"),
 ];
+/// Hibernation: with nobody watching, every background job (sampling, nettop, top, the disk walk) pauses.
+/// A viewer is an open WebSocket, or a /data.json fetch in the last 30 s.
+static VIEWERS: AtomicUsize = AtomicUsize::new(0);
+static LAST_HTTP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn unix_secs() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+fn awake() -> bool { VIEWERS.load(Relaxed) > 0 || unix_secs().saturating_sub(LAST_HTTP.load(Relaxed)) < 30 }
+fn wait_awake() { while !awake() { thread::sleep(Duration::from_millis(500)); } }
+
 const DU_TIMEOUT: Duration = Duration::from_secs(600);
 const FLOOR_PCT: f64 = 0.08; // cells smaller than this (% of capacity) fold into "N small procs"
 
@@ -69,7 +77,8 @@ fn fast_du(path: &str, depth: u32, timeout: Duration, progress: Option<&(dyn Fn(
     let nodes = Mutex::new(vec![Node { parent: 0, depth: 0, own: rm.blocks() * 512, path: path.to_string() }]);
     let queue = Mutex::new(VecDeque::from([(0usize, path.to_string(), 0u32)]));
     let pending = AtomicUsize::new(1); // dirs queued or being read
-    let deadline = Instant::now() + timeout;
+    let paused_ms = std::sync::atomic::AtomicU64::new(0);
+    let base_deadline = Instant::now() + timeout;
     let t_start = Instant::now();
     let last_report = std::sync::atomic::AtomicU64::new(0);
     let entries_of = |n: &Vec<Node>| -> Vec<(String, u64)> {
@@ -83,6 +92,12 @@ fn fast_du(path: &str, depth: u32, timeout: Duration, progress: Option<&(dyn Fn(
               #[cfg(target_os = "macos")]
               unsafe { libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG); }
               loop {
+                if !awake() {
+                    let t = Instant::now();
+                    wait_awake();
+                    paused_ms.fetch_add(t.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
+                let deadline = base_deadline + Duration::from_millis(paused_ms.load(Ordering::Relaxed));
                 let job = queue.lock().unwrap().pop_back();
                 let Some((idx, dir, d)) = job else {
                     if pending.load(Ordering::SeqCst) == 0 || Instant::now() > deadline { break; }
@@ -159,7 +174,6 @@ fn spawn_scanner(state: Arc<Mutex<ScanState>>, root: String, every: Duration) {
 struct Shared {
     snap: Mutex<(u64, String)>, // (sequence, json)
     cv: Condvar,
-    clients: AtomicUsize,
     scans: AtomicUsize,
 }
 
@@ -412,6 +426,7 @@ fn spawn_cmprs(map: CmprsMap) {
         return;
     }
     thread::spawn(move || loop {
+        wait_awake();
         let out = sh("nice", &["top", "-l", "1", "-o", "cmprs", "-n", "150", "-stats", "pid,cmprs"]);
         let mut cur = HashMap::new();
         for line in out.lines() {
@@ -432,13 +447,15 @@ fn spawn_nettop(map: NetMap, secs: u64) {
     if !cfg!(target_os = "macos") {
         return;
     }
-    thread::spawn(move || {
+    thread::spawn(move || loop {
+        wait_awake();
         let child = Command::new("nettop").args(["-P", "-d", "-s", &secs.to_string(), "-L", "0", "-J", "bytes_in,bytes_out", "-x"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
         let Ok(mut child) = child else { return };
         let out = BufReader::new(child.stdout.take().unwrap());
         let (mut blocks, mut cur): (u32, HashMap<u32, (String, f64, f64)>) = (0, HashMap::new());
         for line in out.lines().map_while(Result::ok) {
             if line.starts_with(',') {
+                if !awake() { break; } // everyone left: stop the stream (it restarts on the next viewer)
                 if blocks >= 2 {
                     *map.lock().unwrap() = std::mem::take(&mut cur);
                 }
@@ -455,6 +472,9 @@ fn spawn_nettop(map: NetMap, secs: u64) {
                 }
             }
         }
+        let _ = child.kill();
+        let _ = child.wait();
+        map.lock().unwrap().clear();
     });
 }
 
@@ -478,7 +498,7 @@ fn handle(s: TcpStream, shared: Arc<Shared>) {
     let mut s = s;
     let _ = s.read(&mut buf); // consume the request
     let (ctype, body) = match path.as_str() {
-        "/data.json" => ("application/json", shared.snap.lock().unwrap().1.clone()),
+        "/data.json" => { LAST_HTTP.store(unix_secs(), Relaxed); ("application/json", shared.snap.lock().unwrap().1.clone()) }
         "/" | "/index.html" => ("text/html; charset=utf-8", INDEX.to_string()),
         _ => {
             let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -492,12 +512,12 @@ fn serve_ws(s: TcpStream, shared: Arc<Shared>) {
     let _ = s.set_nodelay(true);
     let Ok(mut ws) = accept(s) else { return };
     let _ = ws.get_ref().set_read_timeout(Some(Duration::from_millis(5)));
-    shared.clients.fetch_add(1, Relaxed);
+    VIEWERS.fetch_add(1, Relaxed);
     let mut seen = 0u64;
     let (tx, rx) = mpsc::channel::<String>();
     loop {
         while let Ok(m) = rx.try_recv() {
-            if ws.send(Message::text(m)).is_err() { shared.clients.fetch_sub(1, Relaxed); return; }
+            if ws.send(Message::text(m)).is_err() { VIEWERS.fetch_sub(1, Relaxed); return; }
         }
         let msg = {
             let mut g = shared.snap.lock().unwrap();
@@ -541,7 +561,7 @@ fn serve_ws(s: TcpStream, shared: Arc<Shared>) {
             Err(_) => break,
         }
     }
-    shared.clients.fetch_sub(1, Relaxed);
+    VIEWERS.fetch_sub(1, Relaxed);
 }
 
 fn main() {
@@ -563,7 +583,7 @@ fn main() {
     spawn_nettop(net.clone(), interval_s.round().max(1.0) as u64);
     let cmprs: CmprsMap = Arc::new(Mutex::new(HashMap::new()));
     spawn_cmprs(cmprs.clone());
-    let shared = Arc::new(Shared { snap: Mutex::new((0, "{}".into())), cv: Condvar::new(), clients: AtomicUsize::new(0), scans: AtomicUsize::new(0) });
+    let shared = Arc::new(Shared { snap: Mutex::new((0, "{}".into())), cv: Condvar::new(), scans: AtomicUsize::new(0) });
     let mut sp = Sampler { sys: System::new().expect("sysinfo"), disks: Disks::new_with_refreshed_list().expect("disks"), last: Instant::now(), tick: 0, models: vec![], net, cmprs, scan, disk_bps, net_bps_dir };
     sp.sys.refresh_processes(ProcessesToUpdate::All, true);
     thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
@@ -572,6 +592,12 @@ fn main() {
 
     let sampler = shared.clone();
     thread::spawn(move || loop {
+        if !awake() {
+            wait_awake();
+            // waking up: the CPU/disk counters span the whole nap, so take a fresh baseline first
+            sp.sys.refresh_processes(ProcessesToUpdate::All, true);
+            sp.last = Instant::now();
+        }
         thread::sleep(interval);
         let j = sp.snapshot();
         let mut g = sampler.snap.lock().unwrap();
