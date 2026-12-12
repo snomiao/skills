@@ -13,3 +13,4 @@ strip = true
 serde_json = "1.0.157"
 sysinfo = "0.40.5"
 tungstenite = "0.30.0"
+libc = "0.2"

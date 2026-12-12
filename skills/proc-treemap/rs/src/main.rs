@@ -48,22 +48,87 @@ struct Top {
     kids: Vec<(String, u64)>,
 }
 
-/// `nice du -kxd <depth> <path>` -> [(path, KiB)]; killed after `timeout` (keeps what was printed).
-fn run_du(path: &str, depth: u32, timeout: Duration) -> Vec<(String, u64)> {
-    let Ok(mut child) = Command::new("nice").args(["-n", "19", "du", "-kxd", &depth.to_string(), path]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return vec![] };
-    let out = child.stdout.take().unwrap();
-    let reader = thread::spawn(move || {
-        BufReader::new(out).lines().map_while(Result::ok).filter_map(|l| { let (k, p) = l.split_once('\t')?; Some((p.to_string(), k.trim().parse().ok()?)) }).collect::<Vec<(String, u64)>>()
-    });
-    let t0 = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => break,
-            Ok(None) if t0.elapsed() > timeout => { let _ = child.kill(); let _ = child.wait(); break; }
-            Ok(None) => thread::sleep(Duration::from_millis(200)),
+/// Native parallel stand-in for `du -kxd <depth> <path>` -> [(path, KiB)] (the path itself plus every
+/// directory down to `depth`). `du` takes many minutes on a 1 TB home folder; this walks it with a few
+/// threads and `lstat` (allocated blocks, same device only, symlinks not followed). Stops at `timeout`
+/// and returns what it has. Hard links count once per name (du counts them once).
+fn fast_du(path: &str, depth: u32, timeout: Duration, progress: Option<&(dyn Fn(Vec<(String, u64)>) + Sync)>) -> Vec<(String, u64)> {
+    use std::collections::VecDeque;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::Ordering;
+    struct Node { parent: usize, depth: u32, own: u64, path: String }
+    // at most two walks at once, each with two threads at macOS background priority (CPU and disk
+    // I/O yield to everything else): a 1 TB home folder must never starve the machine
+    static WALKS: AtomicUsize = AtomicUsize::new(0);
+    while WALKS.fetch_add(1, Ordering::SeqCst) >= 2 { WALKS.fetch_sub(1, Ordering::SeqCst); thread::sleep(Duration::from_millis(500)); }
+    struct Permit;
+    impl Drop for Permit { fn drop(&mut self) { WALKS.fetch_sub(1, Ordering::SeqCst); } }
+    let _permit = Permit;
+    let Ok(rm) = std::fs::symlink_metadata(path) else { return vec![] };
+    let dev = rm.dev();
+    let nodes = Mutex::new(vec![Node { parent: 0, depth: 0, own: rm.blocks() * 512, path: path.to_string() }]);
+    let queue = Mutex::new(VecDeque::from([(0usize, path.to_string(), 0u32)]));
+    let pending = AtomicUsize::new(1); // dirs queued or being read
+    let deadline = Instant::now() + timeout;
+    let t_start = Instant::now();
+    let last_report = std::sync::atomic::AtomicU64::new(0);
+    let entries_of = |n: &Vec<Node>| -> Vec<(String, u64)> {
+        let mut total: Vec<u64> = n.iter().map(|x| x.own).collect();
+        for i in (1..n.len()).rev() { let t = total[i]; total[n[i].parent] += t; }
+        n.iter().enumerate().filter(|(_, x)| x.depth <= depth).map(|(i, x)| (x.path.clone(), total[i] / 1024)).collect()
+    };
+    thread::scope(|sc| {
+        for _ in 0..2 {
+            sc.spawn(|| {
+              #[cfg(target_os = "macos")]
+              unsafe { libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG); }
+              loop {
+                let job = queue.lock().unwrap().pop_back();
+                let Some((idx, dir, d)) = job else {
+                    if pending.load(Ordering::SeqCst) == 0 || Instant::now() > deadline { break; }
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                if Instant::now() > deadline { pending.fetch_sub(1, Ordering::SeqCst); continue; }
+                if let Some(cb) = progress {
+                    let now = t_start.elapsed().as_millis() as u64;
+                    let last = last_report.load(Ordering::Relaxed);
+                    if now >= last + 3000 && last_report.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                        let snap = entries_of(&nodes.lock().unwrap());
+                        cb(snap);
+                    }
+                }
+                let (mut own, mut subs) = (0u64, vec![]);
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for e in rd.flatten() {
+                        let Ok(m) = e.metadata() else { continue };
+                        if m.is_dir() {
+                            if m.dev() == dev { subs.push((e.path().to_string_lossy().into_owned(), m.blocks() * 512)); }
+                        } else {
+                            own += m.blocks() * 512;
+                        }
+                    }
+                }
+                let mut jobs = vec![];
+                {
+                    let mut n = nodes.lock().unwrap();
+                    n[idx].own += own;
+                    for (p, blk) in subs {
+                        n.push(Node { parent: idx, depth: d + 1, own: blk, path: if d + 1 <= depth { p.clone() } else { String::new() } });
+                        jobs.push((n.len() - 1, p, d + 1));
+                    }
+                }
+                // (a node keeps its path only down to the shown depth; the queue carries it for the rest)
+                if !jobs.is_empty() {
+                    pending.fetch_add(jobs.len(), Ordering::SeqCst);
+                    queue.lock().unwrap().extend(jobs);
+                }
+                pending.fetch_sub(1, Ordering::SeqCst);
+              }
+            });
         }
-    }
-    reader.join().unwrap_or_default()
+    });
+    entries_of(&nodes.into_inner().unwrap())
 }
 
 /// Slow background scan: one `du -d 1` per top-level folder, results published as each finishes,
@@ -75,13 +140,17 @@ fn spawn_scanner(state: Arc<Mutex<ScanState>>, root: String, every: Duration) {
         dirs.sort();
         { let mut st = state.lock().unwrap(); st.root = root.clone(); st.done = 0; st.total = dirs.len(); }
         for d in dirs {
-            let entries = run_du(&d, 1, DU_TIMEOUT);
-            let kb = entries.iter().find(|e| e.0 == d).map(|e| e.1).unwrap_or(0);
-            let kids = entries.into_iter().filter(|e| e.0 != d).collect();
-            let mut st = state.lock().unwrap();
-            let top = Top { name: d.rsplit('/').next().unwrap_or(&d).to_string(), path: d.clone(), kb, kids };
-            match st.tops.iter_mut().find(|t| t.path == d) { Some(t) => *t = top, None => st.tops.push(top) }
-            st.done += 1;
+            let publish = |entries: Vec<(String, u64)>| {
+                let kb = entries.iter().find(|e| e.0 == d).map(|e| e.1).unwrap_or(0);
+                let kids = entries.into_iter().filter(|e| e.0 != d).collect();
+                let mut st = state.lock().unwrap();
+                let top = Top { name: d.rsplit('/').next().unwrap_or(&d).to_string(), path: d.clone(), kb, kids };
+                match st.tops.iter_mut().find(|t| t.path == d) { Some(t) => *t = top, None => st.tops.push(top) }
+            };
+            // partial totals are published every few seconds while a big folder is still being walked
+            let entries = fast_du(&d, 1, DU_TIMEOUT, Some(&publish));
+            publish(entries);
+            state.lock().unwrap().done += 1;
         }
         thread::sleep(every);
     });
@@ -454,7 +523,10 @@ fn serve_ws(s: TcpStream, shared: Arc<Shared>) {
                         let (tx, sh2) = (tx.clone(), shared.clone());
                         thread::spawn(move || {
                             let t0 = Instant::now();
-                            let entries = run_du(&path, 2, DU_TIMEOUT);
+                            // partial totals go out every few seconds so the page fills in while a big folder is walked
+                            let (ptx, ppath) = (tx.clone(), path.clone());
+                            let partial = move |entries: Vec<(String, u64)>| { let _ = ptx.send(json!({"dir": {"path": ppath, "entries": entries, "partial": true}}).to_string()); };
+                            let entries = fast_du(&path, 2, DU_TIMEOUT, Some(&partial));
                             sh2.scans.fetch_sub(1, Relaxed);
                             let _ = tx.send(json!({"dir": {"path": path, "entries": entries, "ms": t0.elapsed().as_millis() as u64}}).to_string());
                         });

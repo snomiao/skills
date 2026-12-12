@@ -237,7 +237,7 @@ function drawTreemap(S: Snap, R: Resource[], dur: number) {
 // (over the same WebSocket) for a `du` of that folder, two levels deep, and shows it here.
 type Entry = [string, number];
 const dirCache = new Map<string, Entry[]>();
-let dirPath: string | null = null, sock: WebSocket | undefined;
+let dirPath: string | null = null, sock: WebSocket | undefined, dirPartial = false;
 const fmtKB = (kb: number) => (kb >= 1048576 ? (kb / 1048576).toFixed(1) + " GB" : kb >= 1024 ? (kb / 1024).toFixed(0) + " MB" : kb + " KB");
 const parentOf = (p: string) => p.slice(0, p.lastIndexOf("/")) || "/";
 const baseOf = (p: string) => p.slice(p.lastIndexOf("/") + 1) || p;
@@ -250,6 +250,7 @@ function crumbs(path: string) {
   add("Disk space", () => enterDir(root));
   let acc = root;
   for (const seg of path.startsWith(root) ? path.slice(root.length).split("/").filter(Boolean) : path.split("/").filter(Boolean)) { acc += (acc.endsWith("/") ? "" : "/") + seg; const a = acc; add(seg, () => enterDir(a)); }
+  if (dirPartial && dirPath === path) el.append(Object.assign(document.createElement("span"), { textContent: "  ⏳ still scanning, totals are partial" }));
 }
 // The root view comes from the server's background scan (already done per folder), not a fresh du.
 function rootEntries(S: Snap): Entry[] {
@@ -264,7 +265,7 @@ function rootEntries(S: Snap): Entry[] {
 }
 let scanSeen = -1;
 function enterDir(path: string) {
-  path = path.replace(/(.)\/$/, "$1"); dirPath = path;
+  path = path.replace(/(.)\/$/, "$1"); dirPath = path; dirPartial = false;
   $("tm").hidden = true; $("fm").hidden = false; crumbs(path);
   if (path === last?.scan?.root && last) { dirCache.set(path, rootEntries(last)); scanSeen = last.scan.done; return drawDir(path); }
   if (dirCache.has(path)) return drawDir(path);
@@ -324,7 +325,7 @@ function connect(retry = 0) {
   const ws = new WebSocket(url); sock = ws;
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
-    if (m.dir) { if (m.dir.error) { $("fm").innerHTML = `<div class="busy">Scan refused: ${m.dir.error}. Try again in a moment.</div>`; return; } dirCache.set(m.dir.path, m.dir.entries); if (dirPath === m.dir.path) drawDir(m.dir.path); return; }
+    if (m.dir) { if (m.dir.error) { $("fm").innerHTML = `<div class="busy">Scan refused: ${m.dir.error}. Try again in a moment.</div>`; return; } dirCache.set(m.dir.path, m.dir.entries); dirPartial = !!m.dir.partial; if (dirPath === m.dir.path) { drawDir(m.dir.path); crumbs(m.dir.path); } return; }
     live = true; retry = 0; render(m);
   };
   ws.onclose = () => { live = false; if (last) render(last, 0); setTimeout(() => connect(retry + 1), Math.min(10000, 500 * 2 ** retry)); };
