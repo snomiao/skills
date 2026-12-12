@@ -96,6 +96,8 @@ struct Shared {
 
 /// pid -> (name, bytes_in/s, bytes_out/s), kept fresh by a background `nettop` stream (macOS).
 type NetMap = Arc<Mutex<HashMap<u32, (String, f64, f64)>>>;
+/// pid -> compressed bytes (macOS `top` CMPRS): the best per-process stand-in for "what got swapped".
+type CmprsMap = Arc<Mutex<HashMap<u32, f64>>>;
 
 struct Row {
     app: String,
@@ -104,6 +106,7 @@ struct Row {
     mem: f64,
     disk: f64,
     net: f64,
+    swap: f64,
 }
 
 fn sh(cmd: &str, args: &[&str]) -> String {
@@ -185,6 +188,7 @@ struct Sampler {
     tick: u64,
     models: Vec<String>,
     net: NetMap,
+    cmprs: CmprsMap,
     scan: Arc<Mutex<ScanState>>,
     disk_bps: f64,
     net_bps_dir: f64, // per direction
@@ -240,12 +244,13 @@ impl Sampler {
                 mem: p.memory() as f64 / MIB / mem_total * 100.0,
                 disk: (du.read_bytes + du.written_bytes) as f64 / dt / self.disk_bps * 100.0,
                 net: (ni + no) / (2.0 * self.net_bps_dir) * 100.0,
+                swap: self.cmprs.lock().unwrap().get(&pid.as_u32()).copied().unwrap_or(0.0),
             });
         }
         // processes nettop knows that sysinfo didn't see (short-lived / not permitted)
         for (pid, (name, ni, no)) in net.iter() {
             if !seen_pids.contains(pid) && ni + no > 0.0 {
-                rows.push(Row { app: name.clone(), label: format!("{} [{}]", name, pid), cpu: 0.0, mem: 0.0, disk: 0.0, net: (ni + no) / (2.0 * self.net_bps_dir) * 100.0 });
+                rows.push(Row { app: name.clone(), label: format!("{} [{}]", name, pid), cpu: 0.0, mem: 0.0, disk: 0.0, net: (ni + no) / (2.0 * self.net_bps_dir) * 100.0, swap: 0.0 });
             }
         }
 
@@ -268,6 +273,13 @@ impl Sampler {
         let space = self.disks.iter().find(|d| d.mount_point().to_str() == Some("/System/Volumes/Data")).or_else(|| self.disks.iter().find(|d| d.mount_point().to_str() == Some("/"))).or_else(|| self.disks.first());
         let (sp_total, sp_used) = space.map(|d| (d.total_space() as f64, (d.total_space() - d.available_space()) as f64)).unwrap_or((1.0, 0.0));
         let swap_pct = if swap_total > 0.0 { swap_used / swap_total * 100.0 } else { 0.0 };
+        // swap used, split by each process's share of compressed memory (approximation; falls back to one cell)
+        let cmprs_total: f64 = rows.iter().map(|r| r.swap).sum();
+        let swap_g = if cmprs_total > 0.0 && swap_pct > 0.0 {
+            groups(&rows, |r| r.swap / cmprs_total * swap_pct).0
+        } else {
+            vec![json!({"name": "swap used", "children": [{"name": "swap used", "value": swap_pct}]})]
+        };
         let space_pct = sp_used / sp_total * 100.0;
         let (space_groups, scan_info) = {
             let sc = self.scan.lock().unwrap();
@@ -293,7 +305,7 @@ impl Sampler {
         let rate = |b: f64| if b >= 1e6 { format!("{:.1} MB/s", b / 1e6) } else { format!("{:.0} KB/s", b / 1e3) };
         let gib = |m: f64| format!("{:.1} GiB", m / 1024.0);
         let mut note = if cfg!(target_os = "macos") {
-            "Memory counts what the OS treats as used (app + wired + compressed); the grey cell is the part no process RSS explains.".to_string()
+            "Memory counts what the OS treats as used (app + wired + compressed); the grey cell is the part no process RSS explains. Swap is split by each process's compressed memory (approximate).".to_string()
         } else {
             "Memory counts total minus available; the grey cell is kernel/cache no process RSS explains.".to_string()
         };
@@ -307,7 +319,7 @@ impl Sampler {
             "resources": [
                 res("cpu", "CPU", cpu_pct, ncpu * 100.0, cpu_g),
                 res("mem", "Memory", mem_pct, mem_total, mem_g),
-                res("swap", "Swap", swap_pct, swap_total, vec![json!({"name": "swap used", "children": [{"name": "swap used", "value": swap_pct}]})]),
+                res("swap", "Swap", swap_pct, swap_total, swap_g),
                 res("disk", "Disk I/O", disk_pct, self.disk_bps, disk_g),
                 res("net", "Network", net_pct, 2.0 * self.net_bps_dir, net_g),
                 res("space", "Disk space", space_pct, sp_total, space_groups),
@@ -323,6 +335,27 @@ impl Sampler {
         })
         .to_string()
     }
+}
+
+/// Refresh per-process compressed memory every 10 s from `top` (macOS): "2802M", "13K", "0B", "1.5G".
+fn spawn_cmprs(map: CmprsMap) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    thread::spawn(move || loop {
+        let out = sh("nice", &["top", "-l", "1", "-o", "cmprs", "-n", "150", "-stats", "pid,cmprs"]);
+        let mut cur = HashMap::new();
+        for line in out.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(p), Some(v)) = (it.next().and_then(|p| p.parse::<u32>().ok()), it.next()) else { continue };
+            let v = v.trim_end_matches(['+', '-']);
+            let (num, unit) = v.split_at(v.len().saturating_sub(1));
+            let mult = match unit { "K" => 1e3, "M" => 1e6, "G" => 1e9, "B" => 1.0, _ => continue };
+            if let Ok(n) = num.parse::<f64>() { cur.insert(p, n * mult); }
+        }
+        if !cur.is_empty() { *map.lock().unwrap() = cur; }
+        thread::sleep(Duration::from_secs(10));
+    });
 }
 
 /// Stream `nettop` deltas into `map` (macOS). The first block is cumulative, so it is skipped.
@@ -456,8 +489,10 @@ fn main() {
     }
     let net: NetMap = Arc::new(Mutex::new(HashMap::new()));
     spawn_nettop(net.clone(), interval_s.round().max(1.0) as u64);
+    let cmprs: CmprsMap = Arc::new(Mutex::new(HashMap::new()));
+    spawn_cmprs(cmprs.clone());
     let shared = Arc::new(Shared { snap: Mutex::new((0, "{}".into())), cv: Condvar::new(), clients: AtomicUsize::new(0), scans: AtomicUsize::new(0) });
-    let mut sp = Sampler { sys: System::new().expect("sysinfo"), disks: Disks::new_with_refreshed_list().expect("disks"), last: Instant::now(), tick: 0, models: vec![], net, scan, disk_bps, net_bps_dir };
+    let mut sp = Sampler { sys: System::new().expect("sysinfo"), disks: Disks::new_with_refreshed_list().expect("disks"), last: Instant::now(), tick: 0, models: vec![], net, cmprs, scan, disk_bps, net_bps_dir };
     sp.sys.refresh_processes(ProcessesToUpdate::All, true);
     thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     let first = sp.snapshot();

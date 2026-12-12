@@ -2,7 +2,7 @@ import "./style.css";
 import * as d3 from "d3";
 
 type Leaf = { name: string; value: number; lv?: number; path?: string };
-type Group = { name: string; special?: number; idle?: number; tv?: number; path?: string; children: Leaf[] };
+type Group = { name: string; special?: number; idle?: number; tv?: number; path?: string; members?: string; children: Leaf[] };
 type Resource = { id: string; name: string; pct: number; cap: number; children: Group[] };
 type Gauge = { id: string; name: string; pct: number; detail: string };
 type Snap = { scan?: { root: string; done: number; total: number }; ts: string; ncpu: number; load: string; note: string; resources: Resource[]; gauges: Gauge[] };
@@ -65,6 +65,7 @@ try { Object.assign(OPTS, JSON.parse(localStorage.getItem("proc-treemap-opts") |
 // moves to another step once the value is clearly (HYST of a step) past it, so a value hovering at a
 // boundary can't flip back and forth. Resource blocks use coarse x2 steps (Disk I/O and Network are
 // bursty), apps x2; leaves are scaled proportionally inside their app so they never move the app.
+const MIN_SHARE = 0.07; // every visible resource block gets at least this share of the map
 const levels = new Map<string, number>();
 function snap(key: string, total: number, step: number, hyst = 0.7): number {
   const x = Math.log(Math.max(total, 1e-6)) / Math.log(step), cur = levels.get(key);
@@ -113,16 +114,18 @@ function stabilize(S: Snap): Resource[] {
     }
     const appTotals = new Map([...byApp].map(([a, items]) => [a, [...items.values()].reduce((x, y) => x + y, 0)]));
     let smallSum = 0;
+    const smallList: [string, number][] = [];
     for (const [app, t] of [...appTotals]) {
       const k = r.id + "/" + app, now = special.get(app) ? false : folded.has(k) ? t < FOLD_OUT : t < FOLD_IN;
-      if (now) { folded.add(k); smallSum += t; appTotals.delete(app); byApp.delete(app); } else folded.delete(k);
+      if (now) { folded.add(k); smallSum += t; smallList.push([app, t]); appTotals.delete(app); byApp.delete(app); } else folded.delete(k);
     }
     if (smallSum > 0) { byApp.set("other small", new Map([["other small", smallSum]])); appTotals.set("other small", smallSum); special.set("other small", 1); }
     let used = 0;
     const children: Group[] = stableOrder(r.id, appTotals).map((app) => {
       const items = byApp.get(app)!;
       const leaves = stableOrder(`${r.id}/${app}`, items).map((name) => { used += items.get(name)!; return { name, value: items.get(name)!, path: lpaths.get(`${app}\u0001${name}`) }; });
-      return { name: app, special: special.get(app), tv: appTotals.get(app)!, path: gpaths.get(app), children: leaves };
+      const members = app === "other small" ? smallList.sort((a, b) => b[1] - a[1]).slice(0, 25).map(([n, v]) => `${n} ${v.toFixed(2)}%`).join("\n") + (smallList.length > 25 ? `\n… and ${smallList.length - 25} more` : "") : undefined;
+      return { name: app, special: special.get(app), tv: appTotals.get(app)!, path: gpaths.get(app), members, children: leaves };
     });
     const idle = Math.max(0, 100 - used);
     if (idle > 0) children.push({ name: "idle", idle: 1, tv: idle, children: [{ name: "idle", value: idle }] });
@@ -167,11 +170,20 @@ function drawTreemap(S: Snap, R: Resource[], dur: number) {
   const W = el.clientWidth, H = el.clientHeight;
   const root = {
     name: "root",
-    children: R.map((r) => {
-      const apps = r.children.map((g) => { const t = g.children.reduce((b, l) => b + l.value, 0); return { g, k: t > 0 ? snap(`a:${r.id}/${g.name}`, t, 2, 0.8) / t : 0 }; });
-      const tot = apps.reduce((a, x) => a + x.k * x.g.children.reduce((b, l) => b + l.value, 0), 0), kr = tot > 0 ? snap("r:" + r.id, tot, 2) / tot : 1;
-      return { ...r, kind: "r", children: apps.map(({ g, k }) => ({ ...g, kind: "a", rid: r.id, children: g.children.map((l) => ({ ...l, lv: l.value * k * kr, kind: "p", rid: r.id })) })) };
-    }),
+    children: ((): any[] => {
+      // pass 1: snapped area per resource; pass 2: nobody gets less than MIN_SHARE of the total, so a
+      // quiet Disk I/O or Network block stays visible (its label still shows the true percentage)
+      const prep = R.map((r) => {
+        const apps = r.children.map((g) => { const t = g.children.reduce((b, l) => b + l.value, 0); return { g, k: t > 0 ? snap(`a:${r.id}/${g.name}`, t, 2, 0.8) / t : 0 }; });
+        const tot = apps.reduce((a, x) => a + x.k * x.g.children.reduce((b, l) => b + l.value, 0), 0);
+        return { r, apps, tot, area: tot > 0 ? snap("r:" + r.id, tot, 2) : 0 };
+      });
+      const floor = MIN_SHARE * prep.reduce((a, p) => a + p.area, 0);
+      return prep.map(({ r, apps, tot, area }) => {
+        const kr = tot > 0 ? Math.max(area, floor) / tot : 1;
+        return { ...r, kind: "r", children: apps.map(({ g, k }) => ({ ...g, kind: "a", rid: r.id, children: g.children.map((l) => ({ ...l, lv: l.value * k * kr, kind: "p", rid: r.id })) })) };
+      });
+    })(),
   };
   const h = d3.hierarchy<any>(root).sum((d) => d.lv ?? 0); // snapped area (see snap()); no sort: sibling order comes from stabilize()
   const big = (d: any) => d.x1 - d.x0 > 70 && d.y1 - d.y0 > 36;
@@ -203,7 +215,7 @@ function drawTreemap(S: Snap, R: Resource[], dur: number) {
     (enter) => { const e = enter.append("div").attr("class", (d: any) => "n " + ["", "r", "a", "p"][d.depth] + (d.data.idle || d.parent?.data.idle ? " idle" : "") + (rid(d) === "space" ? " clk" : "")).style("opacity", 0); e.append("div").attr("class", "lbl"); geo(e); e.transition(t).style("opacity", 1); return e; },
     (update) => { update.transition(t).call(geo); return update; },
     (exit) => exit.transition(t).style("opacity", 0).remove(),
-  ).order().attr("title", (d: any) => { const v = d.depth === 1 ? d.data.pct : d.depth === 2 ? d.data.tv : d.data.value; return `${clean(d.data.name)} — ${v.toFixed(2)}% of ${S.resources.find((r) => r.id === rid(d))!.name}`; }).select(".lbl").text(text);
+  ).order().attr("title", (d: any) => { const v = d.depth === 1 ? d.data.pct : d.depth === 2 ? d.data.tv : d.data.value; const mem = (d.depth === 3 ? d.parent.data.members : d.data.members) as string | undefined; return `${clean(d.data.name)} — ${v.toFixed(2)}% of ${S.resources.find((r) => r.id === rid(d))!.name}` + (mem ? `\nmerged apps:\n${mem}` : ""); }).select(".lbl").text(text);
 
   // line charts: one overlay layer, so they sit above the cells; viewBox scaling keeps them glued to
   // their cell while it moves
