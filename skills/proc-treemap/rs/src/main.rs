@@ -1,6 +1,6 @@
 //! proc-treemap: serves the treemap page and streams process snapshots over SSE.
 //!
-//!   proc-treemap [--port 5251] [--interval 2] [--bind 127.0.0.1]
+//!   proc-treemap [--port 5251] [--interval 1] [--bind 127.0.0.1]
 //!
 //! GET /            page (embedded assets/index.html)
 //! GET /events      text/event-stream, one JSON snapshot per interval
@@ -181,7 +181,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let opt = |k: &str, d: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned().unwrap_or(d.to_string());
     let (port, bind) = (opt("--port", "5251"), opt("--bind", "127.0.0.1"));
-    let interval = Duration::from_secs_f64(opt("--interval", "2").parse().unwrap_or(2.0));
+    let interval = Duration::from_secs_f64(opt("--interval", "1").parse().unwrap_or(2.0));
 
     let shared = Arc::new(Shared { snap: Mutex::new((0, "{}".into())), cv: Condvar::new(), clients: AtomicUsize::new(0) });
     let mut sys = System::new().expect("sysinfo");

@@ -5,7 +5,7 @@ description: Break down CPU and memory usage per app and per process and show it
 
 # proc-treemap - CPU / memory treemap per process
 
-Renders two treemaps (CPU, memory), grouped app → process, either **live** (Rust server streaming over SSE every 2 s) or as a one-shot snapshot (Python). Memory also gets grey blocks for what no process owns (macOS wired + compressor, Linux kernel/cache), because RSS alone can add up to a fraction of RAM (e.g. a 25 GB model on the GPU shows up as *wired*, not RSS).
+Renders two treemaps (CPU, memory), grouped app → process, either **live** (Rust server streaming over SSE every 1 s) or as a one-shot snapshot (Python). Memory also gets grey blocks for what no process owns (macOS wired + compressor, Linux kernel/cache), because RSS alone can add up to a fraction of RAM (e.g. a 25 GB model on the GPU shows up as *wired*, not RSS).
 
 ## Workflow
 
@@ -27,7 +27,7 @@ Heavy **sys** CPU time + a nearly full swap means memory pressure, not a busy ap
 
 ```bash
 cd <skill-dir>/rs && cargo build --release
-./target/release/proc-treemap --port 5251 --interval 2     # --bind 127.0.0.1 by default
+./target/release/proc-treemap --port 5251 --interval 1     # --bind 127.0.0.1 by default
 open http://127.0.0.1:5251/                                 # xdg-open on Linux; header shows "● LIVE"
 ```
 
