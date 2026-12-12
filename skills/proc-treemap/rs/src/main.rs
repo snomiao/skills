@@ -110,6 +110,24 @@ fn sh(cmd: &str, args: &[&str]) -> String {
     Command::new(cmd).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
 }
 
+/// Chromium/Electron child processes all share one executable name; their command line says what they
+/// do. Renderers (tabs, or extension pages), GPU, and utility services (network, storage, audio...).
+fn chromium_role(cmd: &[std::ffi::OsString]) -> Option<String> {
+    let args: Vec<String> = cmd.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let ty = args.iter().find_map(|a| a.strip_prefix("--type="))?;
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    Some(match ty {
+        "renderer" if flag("--extension-process") => "Extension page".to_string(),
+        "renderer" => "Tab renderer".to_string(),
+        "gpu-process" => "GPU".to_string(),
+        "utility" => args.iter().find_map(|a| a.strip_prefix("--utility-sub-type="))
+            .map(|s| s.rsplit('.').next().unwrap_or(s).to_string())
+            .unwrap_or_else(|| "Utility".to_string()),
+        "" => return None,
+        other => other.to_string(),
+    })
+}
+
 /// "/Applications/Foo.app/Contents/..." -> "Foo", else the executable's file name.
 fn app_of(path: &str, name: &str) -> String {
     for (needle, alias) in ALIASES {
@@ -211,6 +229,7 @@ impl Sampler {
             let name = p.name().to_string_lossy().into_owned();
             let path = p.exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
             let exe: String = path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&name).chars().take(40).collect();
+            let exe = chromium_role(p.cmd()).unwrap_or(exe);
             let du = p.disk_usage();
             let (ni, no) = net.get(&pid.as_u32()).map(|x| (x.1, x.2)).unwrap_or((0.0, 0.0));
             seen_pids.insert(pid.as_u32());
