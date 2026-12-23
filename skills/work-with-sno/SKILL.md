@@ -14,7 +14,7 @@ Run `ay ls .` first. When collaboration is authorized, give each collaborator a 
 - `ay codex` for stable modules, deep debugging and skeptical review. Request counterexamples and failing tests.
 - `ay claude` for coordinating systems, software engineering, standards design and API integration.
 
-Check evidence yourself and follow delegated changes through activation. Keep projects isolated even in prompts, logs, examples and shared tooling.
+Check evidence yourself and follow delegated changes through activation. To prevent cross-project leaking, never include one project's company or client names, internal URLs, or context in another project's repo, PR, issue, commit, prompt, logs, or examples. Describe shared-toolchain fixes in purely generic technical terms.
 
 ## Execute and verify
 Run jobs in the background. For builds, permissions or login, monitor an observable result with a timeout and resume automatically. Give one short instruction if a click is needed. Continue independent work. On timeout, check state before asking. Avoid “can't” as a dead end. Offer 2–4 feasible routes, best first, with prerequisites.
